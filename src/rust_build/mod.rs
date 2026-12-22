@@ -1,7 +1,7 @@
 //! The native Rust build frontend is linked into sccache itself. It resolves
 //! the workspace, holds one artifact lease and submits actual rustc requests.
 //! Ordinary builds use no external Cargo process, job queue or fingerprint database.
-//! Public resolved metadata uses the exact managed Cargo to expose its stable sources.
+//! Public resolved metadata and dependency trees use the exact managed Cargo.
 mod cargo_inspect;
 mod clippy_metadata;
 mod destination;
@@ -14,6 +14,7 @@ mod managed_toolchain;
 ))]
 pub use managed_toolchain::qualify_leased_planner;
 mod metadata;
+mod tree;
 
 use crate::{build_plan, commands::CompileSession, config::Config};
 use anyhow::{Context, Result, ensure};
@@ -42,10 +43,29 @@ pub enum Mode {
     Run,
     Doc,
     Metadata,
+    /// Display the selected Cargo release's dependency tree without updating Cargo.lock.
+    Tree,
     GenerateLockfile,
     Update,
     Fmt,
     Clean,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CargoColor {
+    Auto,
+    Always,
+    Never,
+}
+
+impl CargoColor {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -60,12 +80,17 @@ pub enum Mode {
 pub struct RustBuildArgs {
     #[arg(value_enum)]
     pub mode: Mode,
+    #[command(flatten)]
+    tree: tree::TreeOptions,
     #[arg(long)]
     toolchain: Option<String>,
     #[arg(short = 'v', long, action = clap::ArgAction::Count)]
     verbose: u8,
-    #[arg(long)]
+    #[arg(short = 'm', long)]
     manifest_path: Option<PathBuf>,
+    /// Coloring for Cargo terminal output.
+    #[arg(long, value_enum)]
+    color: Option<CargoColor>,
     #[arg(long)]
     no_deps: bool,
     /// Apply complete machine-applicable Clippy suggestions.
@@ -95,7 +120,7 @@ pub struct RustBuildArgs {
     release: bool,
     #[arg(long, conflicts_with = "release")]
     profile: Option<String>,
-    #[arg(long, value_delimiter = ',')]
+    #[arg(short = 'F', long, value_delimiter = ',')]
     features: Vec<String>,
     #[arg(long)]
     no_default_features: bool,
@@ -178,7 +203,8 @@ impl RustBuildArgs {
     const fn inspects_with_cargo(&self) -> bool {
         // --rustc is an explicit native extension, not a Cargo metadata option.
         // Its compiler alone never implies a sibling Cargo or a daemon lease.
-        matches!(self.mode, Mode::Metadata) && !self.no_deps && self.rustc.is_none()
+        matches!(self.mode, Mode::Tree)
+            || (matches!(self.mode, Mode::Metadata) && !self.no_deps && self.rustc.is_none())
     }
 
     fn parse_native(args: Vec<OsString>) -> Result<Self, clap::Error> {
@@ -194,6 +220,12 @@ impl RustBuildArgs {
             return Err(Self::command().error(
                 clap::error::ErrorKind::ArgumentConflict,
                 "--filter-platform requires metadata",
+            ));
+        }
+        if parsed.mode != Mode::Tree && parsed.tree != tree::TreeOptions::default() {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "tree display options require cargo tree",
             ));
         }
         Ok(parsed)
@@ -593,10 +625,10 @@ fn execute_once(
     let import = import_root(args, &cwd, &environment);
     if args.mode == Mode::Metadata {
         args.validate_metadata_selection()?;
-        if args.inspects_with_cargo() {
-            let installation = cargo_inspect::installation(args, &cwd, import.as_deref())?;
-            return cargo_inspect::metadata(args, installation.root(), import.as_deref());
-        }
+    }
+    if args.inspects_with_cargo() {
+        let installation = cargo_inspect::installation(args, &cwd, import.as_deref())?;
+        return cargo_inspect::inspect(args, installation.root(), import.as_deref());
     }
     let WorkspaceSnapshot {
         workspace,
@@ -1243,21 +1275,7 @@ pub fn run_if_requested() -> Option<Result<i32>> {
             let mode = args
                 .get(if first.starts_with('+') { 2 } else { 1 })?
                 .to_str()?;
-            if !matches!(
-                mode,
-                "build"
-                    | "check"
-                    | "fix"
-                    | "test"
-                    | "clippy"
-                    | "run"
-                    | "doc"
-                    | "metadata"
-                    | "generate-lockfile"
-                    | "update"
-                    | "fmt"
-                    | "clean"
-            ) {
+            if Mode::from_str(mode, false).is_err() {
                 return None;
             }
             return Some(parse(args, Purpose::Execute, None));

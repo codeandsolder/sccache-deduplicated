@@ -1,6 +1,6 @@
 //! Package-manager inspection tools only. Ordinary compiler planning and
 //! execution never invoke Cargo; callers own the managed installation lease.
-use super::{RustBuildArgs, frontend_environment, managed_toolchain};
+use super::{Mode, RustBuildArgs, frontend_environment, managed_toolchain};
 use anyhow::{Context, Result};
 use sccache_rust_build::{Settings, settings};
 use std::{os::unix::process::ExitStatusExt as _, path::Path, process::Command};
@@ -28,13 +28,28 @@ pub(super) fn command(installation: &Path) -> Result<Command> {
 /// A public resolved graph outlives the native build namespace. Let the
 /// selected release resolve directly into its caller-visible source cache;
 /// do not first acquire a second graph or export temporary FUSE paths.
-fn metadata_command(
+fn inspection_command(
     args: &RustBuildArgs,
     installation: &Path,
     import: Option<&Path>,
 ) -> Result<Command> {
     let mut cmd = command(installation)?;
-    cmd.args(["metadata", "--format-version", "1"]);
+    match args.mode {
+        Mode::Metadata => {
+            cmd.args(["metadata", "--format-version", "1"]);
+            for platform in args.filter_platform.iter().chain(args.target.iter()) {
+                cmd.arg("--filter-platform").arg(platform);
+            }
+        }
+        Mode::Tree => {
+            cmd.arg("tree");
+            args.tree.append(&mut cmd, args);
+        }
+        _ => anyhow::bail!("only read-only Cargo inspection modes may run here"),
+    }
+    if let Some(color) = args.color {
+        cmd.arg("--color").arg(color.as_str());
+    }
     if let Some(home) = import {
         cmd.env("CARGO_HOME", home);
     }
@@ -50,15 +65,13 @@ fn metadata_command(
     for (enabled, arg) in [
         (args.all_features, "--all-features"),
         (args.no_default_features, "--no-default-features"),
-        (args.locked, "--locked"),
+        // Inspecting a tree must never create or rewrite the caller's lockfile.
+        (args.locked || args.mode == Mode::Tree, "--locked"),
         (args.offline, "--offline"),
     ] {
         if enabled {
             cmd.arg(arg);
         }
-    }
-    for platform in args.filter_platform.iter().chain(args.target.iter()) {
-        cmd.arg("--filter-platform").arg(platform);
     }
     for _ in 0..args.verbose {
         cmd.arg("-v");
@@ -66,14 +79,14 @@ fn metadata_command(
     Ok(cmd)
 }
 
-pub(super) fn metadata(
+pub(super) fn inspect(
     args: &RustBuildArgs,
     installation: &Path,
     import: Option<&Path>,
 ) -> Result<i32> {
-    let status = metadata_command(args, installation, import)?
+    let status = inspection_command(args, installation, import)?
         .status()
-        .context("run pinned Cargo metadata")?;
+        .context("run pinned Cargo inspection")?;
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
@@ -104,6 +117,106 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         Ok(out.stdout)
+    }
+
+    #[test]
+    fn public_tree_matches_cargo_license_edges_and_preserves_lockfile() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let project = root.join("app");
+        let home = root.join("home");
+        fs::create_dir(&home)?;
+        package(&root.join("leaf"), "leaf", "license='MIT'")?;
+        package(
+            &root.join("hub"),
+            "hub",
+            "license='MIT'\n[dependencies]\nleaf={path='../leaf'}",
+        )?;
+        package(
+            &root.join("relay"),
+            "relay",
+            "license='MIT'\n[dependencies]\nhub={path='../hub'}",
+        )?;
+        for name in ["dev-only", "build-only", "optional"] {
+            package(&root.join(name), name, "license='BSD-3-Clause'")?;
+        }
+        package(
+            &root.join("pm"),
+            "pm",
+            "license='MIT'\n[lib]\nproc-macro=true",
+        )?;
+        package(
+            &project,
+            "app",
+            "license='MIT OR Apache-2.0'\n[workspace]\n[features]\nextra=['dep:optional']\n[dependencies]\nhub={path='../hub'}\nrelay={path='../relay'}\npm={path='../pm'}\noptional={path='../optional',optional=true}\n[dev-dependencies]\ndev-only={path='../dev-only'}\n[build-dependencies]\nbuild-only={path='../build-only'}",
+        )?;
+
+        let located = String::from_utf8(output(Command::new("rustup").args(["which", "cargo"]))?)?;
+        let installation = Path::new(located.trim())
+            .parent()
+            .and_then(Path::parent)
+            .context("fixture Cargo root")?;
+        let official = || -> Result<Command> {
+            let mut cmd = command(installation)?;
+            cmd.current_dir(&project).env("CARGO_HOME", &home);
+            Ok(cmd)
+        };
+        output(official()?.args(["generate-lockfile", "--offline"]))?;
+        let lockfile = project.join("Cargo.lock");
+        let initial = fs::read(&lockfile)?;
+        let switches = [
+            "tree",
+            "--locked",
+            "--offline",
+            "--workspace",
+            "--edges",
+            "normal,no-proc-macro",
+            "--prefix",
+            "depth",
+            "--format",
+            "{p}\t{l}",
+            "--color",
+            "never",
+            "--features",
+            "extra",
+        ];
+        let args = RustBuildArgs::parse_native(
+            std::iter::once("cargo")
+                .chain(switches)
+                .map(OsString::from)
+                .collect(),
+        )?;
+        let mut candidate = inspection_command(&args, installation, Some(&home))?;
+        let actual = output(candidate.current_dir(&project))?;
+        assert_eq!(actual, output(official()?.args(switches))?);
+        let text = std::str::from_utf8(&actual)?;
+        assert!(text.starts_with("0app v") && text.contains("\tMIT OR Apache-2.0"));
+        assert!(text.contains("optional v") && text.contains("\tMIT (*)"));
+        for excluded in ["dev-only v", "build-only v", "pm v"] {
+            assert!(!text.contains(excluded));
+        }
+        assert_eq!(fs::read(&lockfile)?, initial);
+
+        // Even when the caller omits --locked, inspection may not repair
+        // a stale lockfile on their behalf. No build scripts or target tree.
+        let unlocked =
+            RustBuildArgs::parse_native(["cargo", "tree", "--offline"].map(OsString::from).into())?;
+        fs::write(&lockfile, "version = 4\n")?;
+        let failure = inspection_command(&unlocked, installation, Some(&home))?
+            .current_dir(&project)
+            .output()?;
+        assert!(!failure.status.success());
+        assert_eq!(fs::read_to_string(&lockfile)?, "version = 4\n");
+        assert!(!project.join("target").exists());
+        assert!(
+            RustBuildArgs::parse_native(
+                ["cargo", "build", "--edges", "normal"]
+                    .map(OsString::from)
+                    .into()
+            )
+            .is_err()
+        );
+        Ok(())
     }
 
     fn git_package(dep: &Path) -> Result<()> {
@@ -156,7 +269,7 @@ mod tests {
             RustBuildArgs::parse_native(words.iter().map(OsString::from).collect())
         };
         let unlocked = args(&["cargo", "metadata", "--all-features"])?;
-        output(metadata_command(&unlocked, installation, Some(&cache))?.current_dir(&project))?;
+        output(inspection_command(&unlocked, installation, Some(&cache))?.current_dir(&project))?;
         let lock = fs::read(project.join("Cargo.lock"))?;
         let selected = args(&[
             "cargo",
@@ -167,8 +280,9 @@ mod tests {
             "--filter-platform",
             platform,
         ])?;
-        let result =
-            output(metadata_command(&selected, installation, Some(&cache))?.current_dir(&project))?;
+        let result = output(
+            inspection_command(&selected, installation, Some(&cache))?.current_dir(&project),
+        )?;
         let oracle = output(
             command(installation)?
                 .current_dir(&project)
