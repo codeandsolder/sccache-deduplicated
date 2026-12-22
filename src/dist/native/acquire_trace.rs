@@ -159,7 +159,7 @@ impl AcquireTrace {
         Some(s)
     }
 
-    pub(super) fn succeed(&mut self) {
+    pub(super) const fn succeed(&mut self) {
         if let Some(s) = &mut self.span {
             s.succeed();
         }
