@@ -158,6 +158,25 @@ impl Renewal {
             .unwrap_or_else(|| anyhow!("native renewal task terminated"))
     }
 
+    /// Keep a single result lease live across comparison, payload delivery,
+    /// and retention. A boundary is a cancellation/revocation checkpoint,
+    /// not a new ticket or an occasion for a second immediate renewal RPC.
+    #[cfg(any(test, all(target_os = "linux", feature = "dist-client")))]
+    pub(super) fn during<T>(
+        &self,
+        action_check: impl Fn() -> Result<()> + Sync,
+        operation: impl FnOnce(&super::LeaseCheck<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let check = || {
+            action_check()?;
+            self.check()
+        };
+        check()?;
+        let result = operation(&check)?;
+        check()?;
+        Ok(result)
+    }
+
     pub(super) fn finish(self) -> Result<()> {
         crate::http_client::io_runtime()?.block_on(self.finish_async())
     }
@@ -390,6 +409,81 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert_eq!(Instant::now() - start, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn result_phases_share_one_renewal_and_check_action_boundaries() -> Result<()> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let (entered, observed) = std::sync::mpsc::channel();
+        let lease = Renewal::spawn(
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            move |_| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(entered.send(()).map(|()| reply(300)).map_err(Into::into))
+            },
+        )?;
+        observed.recv_timeout(Duration::from_secs(5))?;
+        let checks = AtomicUsize::new(0);
+        // Download and multiple retention groups use the same live result
+        // lease. Each still checks before, during, and after its operation.
+        for _ in 0..3 {
+            lease.during(
+                || {
+                    checks.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+                |check| check(),
+            )?;
+        }
+        let rejected: Result<()> = lease.during(
+            || Err(anyhow!("action cancelled")),
+            |_| panic!("a cancelled action cannot start delivery"),
+        );
+        assert!(rejected.is_err());
+        assert_eq!(checks.load(Ordering::Relaxed), 9);
+        lease.finish()?;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn result_phase_rejects_revocation_even_after_last_payload_check() -> Result<()> {
+        let (release, rejected) = tokio::sync::oneshot::channel::<()>();
+        let response = Mutex::new(Some(rejected));
+        let lease = Renewal::spawn(
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            move |_| {
+                let response = response.lock().unwrap().take().expect("single renewal");
+                async move {
+                    response.await?;
+                    Err(crate::build_runtime::NativeLeaseRejected::Expired.into())
+                }
+            },
+        )?;
+        let staged = lease.during(
+            || Ok(()),
+            |check| {
+                check()?;
+                release
+                    .send(())
+                    .map_err(|()| anyhow!("renewal task gone"))?;
+                let reason = crate::http_client::io_runtime()?.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(2), lease.interrupted()).await
+                })?;
+                assert!(lease_revoked(&reason));
+                Ok(())
+            },
+        );
+        assert!(lease_revoked(
+            &staged.expect_err("cannot install privately staged bytes")
+        ));
+        assert!(lease_revoked(
+            &lease.finish().expect_err("lost result lease")
+        ));
+        Ok(())
     }
 
     #[test]
