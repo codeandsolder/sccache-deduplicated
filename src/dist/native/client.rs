@@ -620,27 +620,31 @@ impl<'a> Delivery<'a> {
         Ok(cost.map(|cost| (cost, rtt)))
     }
 
-    pub(super) fn retain(
+    pub(super) fn retain_groups(
         &mut self,
-        session: &super::result_session::NativeResultSession,
+        groups: &BTreeMap<Ticket, Arc<super::result_session::NativeResultSession>>,
         manifest: &ResultManifest,
-        interval: Duration,
+        lease: &super::renewal::Renewal,
     ) -> Result<()> {
-        let Self {
-            pin, publication, ..
-        } = self;
-        pin.client.with_renewal(pin.ticket, interval, |check| {
-            check()?;
-            if let Some(pending) = publication.take() {
-                pending.confirm(pin)?;
+        if manifest.success() {
+            for group in groups.values() {
+                lease.during(
+                    || self.pin.client.check_action(),
+                    |_| {
+                        if let Some(pending) = self.publication.take() {
+                            pending.confirm(&self.pin)?;
+                        }
+                        group.retain(self.pin.client, self.pin.ticket, manifest)
+                    },
+                )?;
             }
-            session.retain(pin.client, pin.ticket, manifest)
-        })
+        }
+        Ok(())
     }
 
     pub(super) fn with_download<T>(
         &mut self,
-        renewal_interval: Duration,
+        lease: &super::renewal::Renewal,
         declared: &BTreeMap<crate::build_runtime::ContentId, u64>,
         operation: impl FnOnce(&mut BlobDownload<'_>) -> Result<T>,
     ) -> Result<T> {
@@ -650,29 +654,30 @@ impl<'a> Delivery<'a> {
             plans,
         } = self;
         let started = Instant::now();
-        let (value, observation) =
-            pin.client
-                .with_renewal(pin.ticket, renewal_interval, |check| {
-                    let mut delivery = super::peer_delivery::ResultDelivery::new(
-                        pin.client,
-                        pin.ticket,
-                        declared,
-                        publication.as_ref().map(|pending| pending.deadline),
-                        pin.trace,
-                    );
-                    if let Some((obtained, plans)) = plans.take() {
-                        delivery.seed(plans, obtained);
-                    }
-                    let result = operation(&mut |files| {
-                        check()?;
-                        delivery.download_batch(files, check)
-                    })?;
+        let (value, observation) = lease.during(
+            || pin.client.check_action(),
+            |check| {
+                let mut delivery = super::peer_delivery::ResultDelivery::new(
+                    pin.client,
+                    pin.ticket,
+                    declared,
+                    publication.as_ref().map(|pending| pending.deadline),
+                    pin.trace,
+                );
+                if let Some((obtained, plans)) = plans.take() {
+                    delivery.seed(plans, obtained);
+                }
+                let result = operation(&mut |files| {
                     check()?;
-                    if let Some(publication) = publication {
-                        publication.confirm(pin)?;
-                    }
-                    Ok((result, delivery.observation(started.elapsed())))
+                    delivery.download_batch(files, check)
                 })?;
+                check()?;
+                if let Some(publication) = publication {
+                    publication.confirm(pin)?;
+                }
+                Ok((result, delivery.observation(started.elapsed())))
+            },
+        )?;
         *publication = None;
         if pin.assigned {
             pin.delivery = Some(observation);
@@ -824,10 +829,6 @@ impl NativeCacheClient {
             .map_err(|error| client.recover_error(error))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one action owns admission, verified download, retention and installation"
-    )]
     fn run_action_scoped(
         &self,
         spec: &ExecutionSpec,
@@ -892,33 +893,29 @@ impl NativeCacheClient {
                             continue;
                         }
                     }
-                    let staged = renewal.finish().and_then(|()| {
-                        delivery.with_download(policy.renewal_interval, &declared, |download| {
-                            prepared.download(download)
-                        })
-                    });
+                    let staged = delivery
+                        .with_download(&renewal, &declared, |download| prepared.download(download));
                     let staged = match staged {
                         Ok(staged) => staged,
-                        Err(error)
-                            if source == NativeBuildSource::Hit && selection.expected.is_some() =>
-                        {
-                            // No destination or retention group has been changed.
-                            // The trusted payload could not be verified and delivered.
-                            drop(delivery);
-                            let refresh = selection.refresh_after_failure(started, error)?;
-                            outcome =
-                                self.acquire_action(spec, &mut inputs, &refresh, &selected)?;
-                            continue;
+                        Err(error) => {
+                            // Join before closing or replacing the original ticket.
+                            // The original delivery error takes precedence.
+                            drop(renewal.finish());
+                            if source == NativeBuildSource::Hit && selection.expected.is_some() {
+                                // No destination or retention group has been changed.
+                                drop(delivery);
+                                let refresh = selection.refresh_after_failure(started, error)?;
+                                outcome =
+                                    self.acquire_action(spec, &mut inputs, &refresh, &selected)?;
+                                continue;
+                            }
+                            return Err(error);
                         }
-                        Err(error) => return Err(error),
                     };
                     {
                         let _interval = TraceInterval::new(IntervalKind::ResultFinalize);
-                        if manifest.success() {
-                            for group in groups.values() {
-                                delivery.retain(group, &manifest, policy.renewal_interval)?;
-                            }
-                        }
+                        let retained = delivery.retain_groups(&groups, &manifest, &renewal);
+                        renewal.finish_after(retained)?;
                     }
                     let _interval = TraceInterval::new(IntervalKind::ResultInstall);
                     let output = staged.install_action(

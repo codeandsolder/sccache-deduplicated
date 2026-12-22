@@ -316,19 +316,15 @@ fn serve_inner(
                         policy.max_metadata_bytes,
                     )?;
                 }
-                renewal.finish()?;
                 let stream = &mut *inputs.stream;
-                delivery.with_download(build_policy.renewal_interval, &blobs, |download| {
+                let transfer = delivery.with_download(&renewal, &blobs, |download| {
                     serve_result_bytes(stream, policy.max_metadata_bytes, &blobs, download)
-                })?;
-                // Closing a connection-owned result lease is independent of local
-                // file installation. Send completion only after all transfers and
-                // their validation have finished.
-                if manifest.success() {
-                    for group in retained.values() {
-                        delivery.retain(group, &manifest, build_policy.renewal_interval)?;
-                    }
-                }
+                });
+                // Keep the result ticket live through all group publications.
+                // Its single join precedes the final completion message even on error.
+                let result =
+                    transfer.and_then(|()| delivery.retain_groups(&retained, &manifest, &renewal));
+                renewal.finish_after(result)?;
                 drop(delivery);
                 send(stream, &Event::Done, policy.max_metadata_bytes)?;
                 return Ok(());

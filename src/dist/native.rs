@@ -1701,22 +1701,6 @@ impl NativeCacheClient {
         self.lifecycle(ActionLifecycle::Fail(ticket))
     }
 
-    fn with_renewal<T>(
-        &self,
-        ticket: Ticket,
-        interval: Duration,
-        operation: impl FnOnce(&LeaseCheck<'_>) -> Result<T>,
-    ) -> Result<T> {
-        self.check_action()?;
-        let renewals = renewal::Renewal::start(self.clone(), ticket, interval)?;
-
-        let result = operation(&|| {
-            self.check_action()?;
-            renewals.check()
-        });
-        let renewed = renewals.finish();
-        result.and_then(|value| renewed.map(|()| value))
-    }
     /// Observe the client's result ticket.
     ///
     /// # Errors
