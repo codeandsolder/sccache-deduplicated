@@ -1,6 +1,8 @@
 //! The native Rust build frontend is linked into sccache itself. It resolves
 //! the workspace, holds one artifact lease and submits actual rustc requests.
-//! No external Cargo process, Cargo job queue or Cargo fingerprint database.
+//! Ordinary builds use no external Cargo process, job queue or fingerprint database.
+//! Public resolved metadata uses the exact managed Cargo to expose its stable sources.
+mod cargo_inspect;
 mod clippy_metadata;
 mod destination;
 mod fix;
@@ -123,6 +125,9 @@ pub struct RustBuildArgs {
     pub no_run: bool,
     #[arg(long)]
     target: Option<OsString>,
+    /// Limit public metadata to dependencies active on a given target platform.
+    #[arg(long)]
+    filter_platform: Vec<OsString>,
     #[arg(long)]
     target_dir: Option<PathBuf>,
     /// Retain the exact executable and generated-data paths for host execution.
@@ -154,6 +159,28 @@ pub struct RustBuildArgs {
 }
 
 impl RustBuildArgs {
+    fn validate_metadata_selection(&self) -> Result<()> {
+        ensure!(
+            self.format_version == 1,
+            "unsupported metadata format version"
+        );
+        ensure!(
+            !self.inspects_with_cargo() || (self.packages.is_empty() && self.exclude.is_empty()),
+            "cargo metadata does not support package selection"
+        );
+        ensure!(
+            self.no_deps || self.rustc.is_none() || self.filter_platform.is_empty(),
+            "--filter-platform requires a Cargo release, not explicit --rustc"
+        );
+        Ok(())
+    }
+
+    const fn inspects_with_cargo(&self) -> bool {
+        // --rustc is an explicit native extension, not a Cargo metadata option.
+        // Its compiler alone never implies a sibling Cargo or a daemon lease.
+        matches!(self.mode, Mode::Metadata) && !self.no_deps && self.rustc.is_none()
+    }
+
     fn parse_native(args: Vec<OsString>) -> Result<Self, clap::Error> {
         use clap::CommandFactory as _;
         let parsed = Self::try_parse_from(normalize_toolchain_prefix(args))?;
@@ -161,6 +188,12 @@ impl RustBuildArgs {
             return Err(Self::command().error(
                 clap::error::ErrorKind::ArgumentConflict,
                 "--all and --check are formatter options",
+            ));
+        }
+        if parsed.mode != Mode::Metadata && !parsed.filter_platform.is_empty() {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--filter-platform requires metadata",
             ));
         }
         Ok(parsed)
@@ -558,6 +591,13 @@ fn execute_once(
     let cwd = std::env::current_dir()?;
     let environment = frontend_environment(std::env::vars_os().collect());
     let import = import_root(args, &cwd, &environment);
+    if args.mode == Mode::Metadata {
+        args.validate_metadata_selection()?;
+        if args.inspects_with_cargo() {
+            let installation = cargo_inspect::installation(args, &cwd, import.as_deref())?;
+            return cargo_inspect::metadata(args, installation.root(), import.as_deref());
+        }
+    }
     let WorkspaceSnapshot {
         workspace,
         mut settings,
@@ -582,19 +622,13 @@ fn execute_once(
         .or_else(|| settings.target_dir())
         .unwrap_or(&default_target)
         .to_owned();
-    if args.mode == Mode::Metadata {
-        ensure!(
-            args.format_version == 1,
-            "unsupported metadata format version"
-        );
-        if args.no_deps {
-            return metadata::write(&sccache_rust_build::workspace_metadata(
-                &workspace,
-                &cwd.join(&target_root),
-                &registries,
-                None,
-            )?);
-        }
+    if args.mode == Mode::Metadata && args.no_deps {
+        return metadata::write(&sccache_rust_build::workspace_metadata(
+            &workspace,
+            &cwd.join(&target_root),
+            &registries,
+            None,
+        )?);
     }
     if args.mode == Mode::Clean {
         if let Some(output) = OutputDirectory::open(&cwd.join(&target_root), &workspace, false)? {

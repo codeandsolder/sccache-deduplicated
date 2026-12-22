@@ -70,15 +70,41 @@ fn host() -> String {
 }
 
 fn request(args: &RustBuildArgs, cwd: &Path, settings: &Settings) -> Result<ReleaseRequest> {
+    request_with_env(
+        args,
+        cwd,
+        settings,
+        std::env::var_os("RUSTUP_TOOLCHAIN").as_deref(),
+    )
+}
+
+fn request_with_env(
+    args: &RustBuildArgs,
+    cwd: &Path,
+    settings: &Settings,
+    rustup_toolchain: Option<&OsStr>,
+) -> Result<ReleaseRequest> {
     let Pin {
         channel,
         mut components,
         mut targets,
         ..
     } = project_pin(&project_directory(args, cwd)?)?;
+    let inspection_channel = if args.inspects_with_cargo() && args.toolchain.is_none() {
+        rustup_toolchain
+            .map(|name| {
+                name.to_str()
+                    .context("inspection release must be UTF-8")
+                    .map(str::to_owned)
+            })
+            .transpose()?
+    } else {
+        None
+    };
     let channel = args
         .toolchain
         .clone()
+        .or(inspection_channel)
         .or(channel)
         .unwrap_or_else(|| "stable".into());
     let host = host();
@@ -102,6 +128,9 @@ fn request(args: &RustBuildArgs, cwd: &Path, settings: &Settings) -> Result<Rele
     // have no implicit Cargo requirement.
     if args.mode == Mode::Clippy {
         components.extend(["clippy".into(), "cargo".into()]);
+    }
+    if args.inspects_with_cargo() {
+        components.insert("cargo".into());
     }
     if args.mode == Mode::Fmt {
         components.insert("rustfmt".into());
@@ -208,7 +237,10 @@ pub(super) fn select(
         .as_deref()
         .or(args.toolchain_root.as_deref())
         .or_else(|| {
-            if args.rustc.is_none() && args.toolchain.is_none() {
+            if args.rustc.is_none()
+                && args.toolchain.is_none()
+                && !(args.inspects_with_cargo() && std::env::var_os("RUSTUP_TOOLCHAIN").is_some())
+            {
                 settings.toolchain_root()
             } else {
                 None
@@ -357,6 +389,48 @@ pub(super) fn run_runtime(arguments: &[OsString]) -> Result<i32> {
 mod tests {
     use super::*;
     use clap::Parser as _;
+
+    #[test]
+    fn public_inspection_release_precedence_is_bounded_to_official_selectors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::write(
+            temp.path().join("rust-toolchain.toml"),
+            "[toolchain]\nchannel='nightly-2026-12-17'\n",
+        )?;
+        let select =
+            |mode: &str, override_args: &[&str], environment: Option<&str>| -> Result<String> {
+                let args = RustBuildArgs::try_parse_from(
+                    ["cargo", mode]
+                        .into_iter()
+                        .chain(override_args.iter().copied()),
+                )?;
+                request_with_env(
+                    &args,
+                    temp.path(),
+                    &Settings::default(),
+                    environment.map(OsStr::new),
+                )?
+                .manifest_path()
+            };
+        let project = "dist/2026-12-17/channel-rust-nightly.toml";
+        let scanner = "dist/2026-12-03/channel-rust-nightly.toml";
+        assert_eq!(select("metadata", &[], None)?, project);
+        assert_eq!(
+            select("metadata", &[], Some("nightly-2026-12-03"))?,
+            scanner
+        );
+        assert_eq!(
+            select(
+                "metadata",
+                &["--toolchain", "nightly-2026-12-17"],
+                Some("nightly-2026-12-03")
+            )?,
+            project
+        );
+        assert!(select("metadata", &[], Some("/tmp/cargo")).is_err());
+        assert_eq!(select("build", &[], Some("nightly-2026-12-03"))?, project);
+        Ok(())
+    }
 
     #[test]
     fn project_release_and_build_target_select_exact_components() -> Result<()> {
