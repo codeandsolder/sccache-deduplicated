@@ -26,6 +26,8 @@ const TTL: Duration = Duration::ZERO;
 const INTERNAL: &str = "user.sccache.internal-reference";
 /// The synthetic session attribute on directories of a Cargo mount.
 pub const SESSION_XATTR: &str = "user.sccache.session";
+/// A retained package declaration on the immutable registry archive root only.
+const PACKAGE_XATTR: &str = "user.sccache.registry-package-v1";
 /// Publication writes the content reference; reading returns the mount-issued attachment.
 pub const REFERENCE_XATTR: &str = "user.sccache.reference";
 
@@ -851,6 +853,25 @@ pub fn intermediate_session(directory: &Path) -> Result<Option<Ticket>> {
     match rfs::fgetxattr(&file, SESSION_XATTR, &mut bytes[..]) {
         Ok(32) => Ok(Some(Ticket(bytes))),
         Ok(_) => anyhow::bail!("malformed intermediate session token"),
+        Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP | rustix::io::Errno::NOSYS) => {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Read an immutable package candidate without downloading or walking its tree.
+/// Callers must authenticate the receipt with the lease owner before use.
+/// # Errors
+/// Returns an error on malformed attributes or failed filesystem access.
+pub fn registry_source(directory: &Path) -> Result<Option<crate::RegistrySourceRef>> {
+    let file = File::open(directory)?;
+    if !is_fuse(&file)? {
+        return Ok(None);
+    }
+    let mut bytes = [0; 256];
+    match rfs::fgetxattr(&file, PACKAGE_XATTR, &mut bytes[..]) {
+        Ok(n) => Ok(Some(sccache_binary_codec::encoding().decode(&bytes[..n])?)),
         Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP | rustix::io::Errno::NOSYS) => {
             Ok(None)
         }

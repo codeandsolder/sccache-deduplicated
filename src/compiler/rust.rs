@@ -67,6 +67,13 @@ mod planned;
 mod planned_identity;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod planned_source;
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod registry_probe;
 use input_roles::{RustInputRoles, extern_bindings, extern_operands, hash_rust_extern_bindings};
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) use planned_identity::key as planned_semantic_key;
@@ -3926,6 +3933,19 @@ impl<T> CompilerHasher<T> for RustHasher
 where
     T: CommandCreatorSync,
 {
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    async fn qualify_nested_source(
+        &mut self,
+        context: &mut GenerateHashKeyContext<'_, T>,
+    ) -> Result<()> {
+        registry_probe::qualify(self, context).await
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "Rust cache-key construction is an ordered cache-key ABI; keeping every hashed input in one pipeline makes omissions and reordering auditable"

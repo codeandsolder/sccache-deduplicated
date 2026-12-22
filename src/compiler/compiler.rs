@@ -445,6 +445,16 @@ where
         context: GenerateHashKeyContext<'_, T>,
     ) -> Result<HashResult>;
 
+    /// Promote a nested compiler to a declared action only after establishing
+    /// its source and complete input contract.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    async fn qualify_nested_source(
+        &mut self,
+        _context: &mut GenerateHashKeyContext<'_, T>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Optional profile-authorized compiler-free object generation.
     /// Returning None keeps the ordinary native compiler result contract.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -532,14 +542,27 @@ where
             let preparation = native.acquire_preparation().await?;
             let start = Instant::now();
             activity::phase(Phase::HashInputs);
-            let context = GenerateHashKeyContext {
-                intent: DiscoveryIntent::Native(invocation.clone()),
+            let mut context = GenerateHashKeyContext {
+                intent: DiscoveryIntent::Native(invocation),
                 creator: &creator,
                 cwd: cwd.clone(),
                 env_vars,
                 pool: &pool,
                 session,
             };
+            if matches!(&context.intent, DiscoveryIntent::Native(native) if native.planned().is_none())
+            {
+                preparation
+                    .scope(self.qualify_nested_source(&mut context))
+                    .await?;
+            }
+            #[cfg(not(test))]
+            let DiscoveryIntent::Native(invocation) = &context.intent;
+            #[cfg(test)]
+            let DiscoveryIntent::Native(invocation) = &context.intent else {
+                bail!("native compile context missing");
+            };
+            let invocation = invocation.clone();
             if mode == crate::build_runtime::ActionMode::Reuse
                 && invocation.planned().is_none()
                 && let Some((key, output)) =
