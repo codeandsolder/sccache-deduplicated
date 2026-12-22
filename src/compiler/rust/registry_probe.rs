@@ -202,7 +202,6 @@ impl Candidate {
             || !parsed.crate_types.rlib
             || parsed.crate_types.cdylib
             || parsed.crate_types.staticlib
-            || !parsed.crate_types.others.is_empty()
             || parsed.link_mode != RustLinkMode::None
             || absolute_env_path(env, "CARGO_MANIFEST_DIR", cwd).as_deref() != Some(cwd)
             || env.iter().any(|(name, value)| {
