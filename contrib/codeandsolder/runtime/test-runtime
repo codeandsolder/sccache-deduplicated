@@ -13,8 +13,11 @@ mkdir -p "$2"
 root=$(realpath -- "$2")
 "$here/verify-image" "$image"
 mkdir -p "$root/plain/src" "$root/mixed/src" "$root/mixed/mac/src"
-trap 'rm -rf -- "$root/plain/target" "$root/mixed/target" "$root/plain/probe.o" "$root/plain/probe-cxx.o"' EXIT
+nested_bind=$(mktemp -d -- /tmp/sccache-nested-bind.XXXXXXXX)
+trap 'rm -rf -- "$nested_bind" "$root/plain/target" "$root/mixed/target" "$root/plain/probe.o" "$root/plain/probe-cxx.o"' EXIT
 
+mkdir -p "$nested_bind/with spaces/leaf"
+printf 'probe\n' > "$nested_bind/with spaces/leaf/witness"
 cd "$root/plain"
 cat > Cargo.toml <<'TOML'
 [package]
@@ -28,7 +31,8 @@ printf '%s\n' 'pub fn value(x: u64) -> u64 { x.rotate_left(21).wrapping_mul(0x61
 printf '%s\n' '#include <stdint.h>' 'uint64_t resident_c(uint64_t x) { return x * 31; }' > probe.c
 printf '%s\n' '#include <vector>' 'int resident_cxx(const std::vector<int>& x) { return x.empty() ? 0 : x.front(); }' > probe.cc
 # shellcheck disable=SC2016 # Commands execute in the runtime filesystem.
-"$here/run" --image "$image" --offline --report-actions -- /bin/bash -ec '
+"$here/run" --image "$image" --bind "$nested_bind/with spaces/leaf" --offline --report-actions -- /bin/bash -ec '
+    test "$(<"$1/witness")" = probe
     # Exercise the actual managed client configuration before any compile.
     # This is the discovery route used by cargo-anoint and cargo metadata.
     test -f "$SCCACHE_CONF"
@@ -42,7 +46,7 @@ printf '%s\n' '#include <vector>' 'int resident_cxx(const std::vector<int>& x) {
     sccache /usr/bin/gcc -c probe.c -o probe.o > c.log 2>&1
     sccache /usr/bin/g++ -c probe.cc -o probe-cxx.o > cxx.log 2>&1
     sccache --native-rust -- build --offline -j2 -vv > rust.log 2>&1
-'
+' _ "$nested_bind/with spaces/leaf"
 for language in c cxx rust; do
     printf '%s ' "$language"
     awk -v mode=reuse -v exact_source=1 -f "$here/../native-action-report.awk" "$language.log"

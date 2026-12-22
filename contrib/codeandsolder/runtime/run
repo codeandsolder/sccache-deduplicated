@@ -371,6 +371,10 @@ build_env=()
 if [[ $host_toolchain == true ]]; then
     if [[ $managed_rust == true && -n $managed_rust_root && $managed_rust_root != /run/sccache-shared/toolchains/* ]]; then
         [[ $managed_rust_root == /* && $managed_rust_root != *,* ]] || exit 64
+        if [[ $managed_rust_root == /tmp/* ]]; then
+            [[ $(realpath -e -- "$managed_rust_root") == "$managed_rust_root" ]] || exit 64
+            mkdir -p -- "$session$managed_rust_root"
+        fi
         mounts+=(--mount "type=bind,src=$managed_rust_root,dst=$managed_rust_root,readonly")
     fi
     # Pass names, not values, to avoid exposing the inherited environment in
@@ -420,6 +424,14 @@ mounts+=(--mount "type=bind,src=$(dirname "$update_state"),dst=/etc/sccache/upda
          --mount "type=bind,src=/run/sccache-shared,dst=/run/sccache-shared,readonly,bind-propagation=rslave"
          --mount "type=bind,src=$profile_tool,dst=/usr/local/bin/sccache-runtime-profile,readonly")
 
+# Docker sets up child mountpoints as root. If a bind is nested under our
+# private /tmp, create its directory chain as the caller first, so that
+# removing the private scratch tree never requires root after unmount.
+for path in "${seen[@]}"; do
+    if [[ $path == /tmp/* ]]; then
+        mkdir -p -- "$session$path"
+    fi
+done
 mounts+=(--mount "type=bind,src=$session/tmp,dst=/tmp")
 printf '%s\n%s\n%s\n' "$image" "$profile_key" "$request" > "$session/runtime-session"
 mounts+=(--mount "type=bind,src=$session/runtime-session,dst=/run/sccache-runtime-session,readonly")
