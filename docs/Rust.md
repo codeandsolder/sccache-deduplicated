@@ -42,6 +42,8 @@ code or native linking, caller job limits are validated during dependency
 discovery but worker execution uses its own default scheduling. Both the
 semantic key and declared execution therefore describe the same invocation.
 Codegen partitioning and opaque or linker scheduling options remain inputs.
+Older rustc versions use stable ordering for independent `--cfg` predicates
+without rewriting their codegen or scheduling options.
 
 Ordinary Rust library codegen uses a private, fixed worker output directory.
 Only the typed output-directory operand and declared artifact destinations

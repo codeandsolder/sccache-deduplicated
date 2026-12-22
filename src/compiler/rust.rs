@@ -2203,11 +2203,18 @@ fn normalize_native_delivery_arguments(arguments: &mut Vec<Argument<ArgData>>) -
     artifacts
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExecutionArgumentScope {
+    RawCfgOnly,
+    QualifiedFrontend,
+}
+
 /// Lower the same independent fields used for semantic identity into the
 /// actual worker invocation. Preserve typed operands outside those fields.
 fn normalize_native_execution_arguments(
     arguments: &mut Vec<Argument<ArgData>>,
     exact_outputs: bool,
+    scope: ExecutionArgumentScope,
 ) -> Result<()> {
     if arguments.iter().any(|arg| arg.flag_or_raw() == "--") {
         return Ok(());
@@ -2218,6 +2225,9 @@ fn normalize_native_execution_arguments(
             return true;
         }
         let flag = argument.flag_or_raw();
+        if scope == ExecutionArgumentScope::RawCfgOnly && flag != "--cfg" {
+            return true;
+        }
         let value = match argument {
             Argument::WithValue(_, value, _) => Some(value.clone().into_arg_os_string()),
             _ => None,
@@ -2234,7 +2244,18 @@ fn normalize_native_execution_arguments(
             true
         }
     });
-    let lowered = super::rust_key_arguments::normalize(&fields, None)
+    let fields = match scope {
+        ExecutionArgumentScope::QualifiedFrontend => {
+            super::rust_key_arguments::normalize(&fields, None)
+        }
+        ExecutionArgumentScope::RawCfgOnly => {
+            // Older rustc accepts cfg predicates as a set. Keep their actual
+            // spelling and multiplicity; do not lower any codegen settings.
+            fields.sort_unstable();
+            fields
+        }
+    };
+    let lowered = fields
         .into_iter()
         .flat_map(|(flag, value)| std::iter::once(flag).chain(value));
     for arg in ArgsIter::new(lowered, ARGS) {
@@ -5421,19 +5442,24 @@ where
         // independent semantic fields before both hashing and execution,
         // including linked actions, so the exact runtime context cannot undo
         // the frontend's canonical argument identity.
-        let normalize_execution = native_discovery
-            && !opaque
-            && !is_clippy_driver(&self.executable)
-            && super::rust_key_arguments::parallel_frontend_qualified(&self.version);
-        if normalize_execution {
+        if native_discovery && !opaque && !is_clippy_driver(&self.executable) {
+            let scope = if super::rust_key_arguments::parallel_frontend_qualified(&self.version) {
+                ExecutionArgumentScope::QualifiedFrontend
+            } else {
+                ExecutionArgumentScope::RawCfgOnly
+            };
             // Scheduling controls for ordinary non-linking rustc invocations
             // are worker policy. Keep them for native linker invocations.
-            if self.parsed_args.link_mode == RustLinkMode::None && !self.parsed_args.exact_outputs {
+            if scope == ExecutionArgumentScope::QualifiedFrontend
+                && self.parsed_args.link_mode == RustLinkMode::None
+                && !self.parsed_args.exact_outputs
+            {
                 effective_arguments.retain(|argument| !execution_parallelism_argument(argument));
             }
             normalize_native_execution_arguments(
                 &mut effective_arguments,
                 self.parsed_args.exact_outputs,
+                scope,
             )?;
         }
         let hash_os_string_arguments = effective_arguments
@@ -7979,15 +8005,22 @@ mod test {
     use std::sync::{Arc, Mutex};
     use test_case::test_case;
 
+    fn lower_exact_rust_args(
+        flags: &[&str],
+        scope: ExecutionArgumentScope,
+    ) -> Result<Vec<Argument<ArgData>>> {
+        let mut args = ArgsIter::new(flags.iter().map(OsString::from), ARGS)
+            .map(|arg| arg.map(|arg| arg.normalize(NormalizedDisposition::Separated)))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        normalize_native_execution_arguments(&mut args, true, scope)?;
+        Ok(args)
+    }
+
     #[test]
     fn exact_rust_outputs_preserve_emit_destinations_and_normalize_independent_options()
     -> Result<()> {
-        let lower = |flags: &[&str]| -> Result<Vec<Argument<ArgData>>> {
-            let mut args = ArgsIter::new(flags.iter().map(OsString::from), ARGS)
-                .map(|arg| arg.map(|arg| arg.normalize(NormalizedDisposition::Separated)))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            normalize_native_execution_arguments(&mut args, true)?;
-            Ok(args)
+        let lower = |flags: &[&str]| {
+            lower_exact_rust_args(flags, ExecutionArgumentScope::QualifiedFrontend)
         };
         let first = lower(&[
             "--emit=link=first",
@@ -8013,6 +8046,26 @@ mod test {
             "--cfg=b",
         ])?;
         assert_ne!(first, changed);
+        Ok(())
+    }
+
+    #[test]
+    fn old_rustc_worker_arguments_share_independent_cfg_order_only() -> Result<()> {
+        let lower =
+            |flags: &[&str]| lower_exact_rust_args(flags, ExecutionArgumentScope::RawCfgOnly);
+        let original = lower(&["--cfg=y", "-Copt-level=1", "--cfg=x", "-Copt-level=2"])?;
+        assert_eq!(
+            original,
+            lower(&["--cfg=x", "-Copt-level=1", "-Copt-level=2", "--cfg=y"])?
+        );
+        assert_ne!(
+            original,
+            lower(&["--cfg=x", "-Copt-level=2", "-Copt-level=1", "--cfg=y"])?
+        );
+        assert_ne!(
+            original,
+            lower(&["--cfg=x", "-Copt-level=1", "-Copt-level=2", "--cfg=z"])?
+        );
         Ok(())
     }
 
