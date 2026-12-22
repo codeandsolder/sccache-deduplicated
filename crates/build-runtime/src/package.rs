@@ -528,6 +528,22 @@ impl PackageTransferCost {
         }
     }
 
+    /// Estimate raw transfer for a set of currently missing blobs, including
+    /// request overhead once per parallel batch. Invalid estimates cannot select an archive.
+    #[must_use]
+    pub fn raw_transfer_nanoseconds(self, bytes: u128, files: usize) -> Option<u128> {
+        if files == 0 || self.validate().is_err() {
+            return None;
+        }
+        let batches = (files as u128).div_ceil(u128::from(self.raw_parallelism));
+        let transfer =
+            bytes.saturating_mul(1_000_000_000) / u128::from(self.download_bytes_per_second);
+        Some(
+            transfer
+                .saturating_add(batches.saturating_mul(u128::from(self.raw_request_nanoseconds))),
+        )
+    }
+
     /// Predict savings over exact-blob delivery for an arbitrary archive
     /// route. Charge the complete archive expansion and receiver import,
     /// not just the requested subset. A zero or unknown rate is ineligible.
@@ -539,15 +555,7 @@ impl PackageTransferCost {
         package: PackageTransportMetadata,
         transfer_nanoseconds: u128,
     ) -> Option<u128> {
-        const SECOND: u128 = 1_000_000_000;
-        if raw_files == 0 || self.validate().is_err() {
-            return None;
-        }
-        let rate = u128::from(self.download_bytes_per_second);
-        let request = u128::from(self.raw_request_nanoseconds);
-        let batches = (raw_files as u128).div_ceil(u128::from(self.raw_parallelism));
-        let raw_cost = (raw_bytes.saturating_mul(SECOND) / rate)
-            .saturating_add(batches.saturating_mul(request));
+        let raw_cost = self.raw_transfer_nanoseconds(raw_bytes, raw_files)?;
         let archive_cost =
             transfer_nanoseconds.saturating_add(self.package_processing_nanoseconds(package));
         raw_cost
