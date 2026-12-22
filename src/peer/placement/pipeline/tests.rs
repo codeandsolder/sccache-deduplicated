@@ -651,8 +651,8 @@ fn direct_input_is_not_charged_to_scheduler_shared_link() {
         // Moving one blob off the contended link saves 2 s minus its 100 ms
         // peer transfer, but both inputs still incur raw request processing.
         let saved = Duration::from_secs_f64(baseline.inputs_ready_at)
-            - Duration::from_secs_f64(result.inputs_ready_at);
-        assert_eq!(saved, Duration::from_millis(1900));
+            .checked_sub(Duration::from_secs_f64(result.inputs_ready_at));
+        assert_eq!(saved, Some(Duration::from_millis(1900)));
     }
 }
 
