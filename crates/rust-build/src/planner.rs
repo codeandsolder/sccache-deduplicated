@@ -668,14 +668,20 @@ impl<'a> Planner<'a> {
         if self.options.mode == Mode::Doc {
             return self.allocate_rustdoc(false);
         }
+        let explicit = self.options.explicit_targets();
+        ensure!(
+            self.options.mode != Mode::Test
+                || !self.options.has(crate::PlanFlag::DocOnly)
+                || !explicit,
+            "--doc cannot be mixed with other target selection options"
+        );
         let roots = self.allocate_selected_targets()?;
+        // Default tests add a separate doctest unit. Explicit targets, including
+        // --lib and --all-targets, only request ordinary test units.
         let doctests = self.options.mode == Mode::Test
             && !self.options.has(crate::PlanFlag::NoRun)
-            && !self.options.has(crate::PlanFlag::NoDoc);
-        ensure!(
-            !roots.is_empty() || (doctests && self.options.has(crate::PlanFlag::DocOnly)),
-            "no selected targets have their required features"
-        );
+            && !self.options.has(crate::PlanFlag::NoDoc)
+            && !explicit;
         ensure!(
             self.options.mode != Mode::Run || roots.len() == 1,
             "run requires exactly one binary"
@@ -684,6 +690,10 @@ impl<'a> Planner<'a> {
         if doctests {
             self.allocate_rustdoc(true)?;
         }
+        ensure!(
+            !self.requested.is_empty(),
+            "no selected targets have their required features"
+        );
         Ok(())
     }
 
@@ -836,7 +846,13 @@ impl<'a> Planner<'a> {
                 }
                 let harness_target = matches!(target.kind, TargetKind::Test | TargetKind::Bench);
                 let test_mode = self.options.mode == Mode::Test || harness_target;
-                if self.options.mode != Mode::Test || target.tests.enabled || harness_target {
+                let explicit_lib =
+                    target.kind == TargetKind::Library && self.options.explicit_targets();
+                if self.options.mode != Mode::Test
+                    || target.tests.enabled
+                    || harness_target
+                    || explicit_lib
+                {
                     let compiled = if target.kind == TargetKind::Library && !test_mode {
                         self.libraries[unit].context("missing library node")?
                     } else if target.kind == TargetKind::Binary && !test_mode {
@@ -997,9 +1013,7 @@ impl<'a> Planner<'a> {
                     continue;
                 }
                 let selected = if test {
-                    spec.kind == TargetKind::Library
-                        && spec.tests.doctest
-                        && self.selects(unit, spec)
+                    self.options.selects_doctest(spec)
                 } else {
                     spec.doc
                         && if resolved.root {
@@ -3169,6 +3183,77 @@ default-run = "shared"
             previous = Some(index);
         }
         assert_eq!(&observed, expected);
+    }
+
+    #[test]
+    fn library_test_and_doctest_roots_match_cargo_target_filters() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        let settings = Settings::default();
+        let toolchain =
+            crate::CompilerIdentity::test_toolchain(root)?.platforms(None, &settings)?;
+        let manifest = root.join("Cargo.toml");
+        let unit = &["test"][..];
+        let docs = &["doctest"][..];
+        for (lib_options, defaults) in [
+            ("", &["test", "doctest"][..]),
+            ("test = false", docs),
+            ("doctest = false", unit),
+        ] {
+            fs::write(
+                &manifest,
+                format!(
+                    "[package]\nname='fixture'\nversion='1.0.0'\nedition='2024'\n[lib]\n{lib_options}\n"
+                ),
+            )?;
+            let workspace = Workspace::discover(&manifest)?;
+            let graph = test_support::fixture_graph(root, &workspace, &toolchain)?;
+            for (name, flag, lib, expected) in [
+                ("default", None, false, defaults),
+                ("--lib", None, true, unit),
+                (
+                    "--all-targets",
+                    Some(crate::PlanFlag::AllTargets),
+                    false,
+                    unit,
+                ),
+                ("--doc", Some(crate::PlanFlag::DocOnly), false, docs),
+            ] {
+                let options = PlanOptions {
+                    mode: Mode::Test,
+                    flags: flag.into_iter().collect(),
+                    targets: lib
+                        .then_some((TargetKind::Library, crate::TargetSelection::All))
+                        .into_iter()
+                        .collect(),
+                    // Test names are libtest filters, never Cargo target selectors.
+                    trailing: vec!["library_unit".into()],
+                    ..PlanOptions::default()
+                };
+                let selected = Planner::select(
+                    &graph,
+                    &workspace,
+                    &settings,
+                    &toolchain,
+                    &options,
+                    root.join("intermediate"),
+                    root.join("target/debug"),
+                )?;
+                let actions = &selected.planner;
+                let mut actual = Vec::new();
+                for &index in &actions.requested {
+                    actual.push(match actions.nodes[index].action {
+                        Action::Run { .. } => "test",
+                        Action::Rustdoc { test: true, .. } => "doctest",
+                        _ => bail!("unexpected root for {name} with {lib_options}"),
+                    });
+                }
+                assert_eq!(actual, expected, "{name} with {lib_options}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
