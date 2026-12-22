@@ -159,6 +159,10 @@ pub struct RustBuildArgs {
 }
 
 impl RustBuildArgs {
+    const fn inspects_with_cargo(&self) -> bool {
+        matches!(self.mode, Mode::Metadata) && !self.no_deps
+    }
+
     fn parse_native(args: Vec<OsString>) -> Result<Self, clap::Error> {
         use clap::CommandFactory as _;
         let parsed = Self::try_parse_from(normalize_toolchain_prefix(args))?;
