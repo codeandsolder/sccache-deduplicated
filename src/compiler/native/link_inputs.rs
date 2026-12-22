@@ -10,6 +10,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 pub(super) mod auxiliary;
 mod closure;
+mod cmake;
 pub(super) mod compile;
 mod declared;
 pub(super) use declared::DeclaredLink;
@@ -1526,6 +1527,13 @@ impl LinkInputs {
                 compound.as_ref().map(|source| (source, root)),
             )
         });
+        let probe_objects = relative_root
+            .as_deref()
+            .zip(independent_output_arguments.as_deref())
+            .filter(|_| compound.is_none() && closure.executable)
+            .and_then(|(root, arguments)| {
+                cmake::ProbeObjects::discover(&capture.cwd, root, arguments)
+            });
         if driver.gcc_lto.is_some()
             && driver.plugin_loader != driver::PluginLoader::Ignored
             && !ordinary_inputs()
@@ -1562,8 +1570,16 @@ impl LinkInputs {
             normalized,
             (retained_environment.as_deref(), projected_root.as_deref()),
         )?;
-        let (inputs, projected_arguments) =
-            finish_driver_mapping(inputs, compound, &mut relative_root, &mut environment)?;
+        let (inputs, projected_arguments) = finish_driver_mapping(
+            inputs,
+            compound,
+            probe_objects.as_ref(),
+            &mut relative_root,
+            &mut environment,
+        )?;
+        let independent_output_arguments = probe_objects
+            .map(|probe| probe.arguments)
+            .or(independent_output_arguments);
         Ok(DirectDriverPlan {
             tools,
             inputs,
@@ -1625,6 +1641,7 @@ fn observe_compound_source(
 fn finish_driver_mapping(
     inputs: pkg::ToolchainPackageBuilder,
     compound: Option<compile::ProjectedSource>,
+    probe_objects: Option<&cmake::ProbeObjects>,
     relative_root: &mut Option<PathBuf>,
     environment: &mut BTreeMap<OsString, OsString>,
 ) -> Result<(MappedTree, Option<Vec<OsString>>)> {
@@ -1633,8 +1650,14 @@ fn finish_driver_mapping(
     };
     // Decide the immutable layout before admission, without keeping a second
     // physical execution contract around for speculative retries.
-    let candidate = inputs
-        .clone()
+    let mut relocated = inputs.clone();
+    if let Some(probe) = probe_objects {
+        relocated.add_root_mapping(
+            probe.physical.clone(),
+            Path::new(relocation::LOGICAL_ROOT).join(cmake::ProbeObjects::LOGICAL),
+        );
+    }
+    let candidate = relocated
         .with_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT))
         .and_then(pkg::ToolchainPackageBuilder::into_native_mapping)
         .and_then(|mut candidate| {

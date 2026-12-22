@@ -711,7 +711,7 @@ impl NativeSourcePaths {
 /// A `CMake` `try_compile` owns a generated `CMake` project under its documented
 /// scratch parent. Treat the whole scratch project as a build coordinate,
 /// not an arbitrary matching substring in an unrelated path.
-fn cmake_probe_root(cwd: &Path) -> Option<&Path> {
+pub(super) fn cmake_probe_root(cwd: &Path) -> Option<&Path> {
     cwd.ancestors().find(|root| {
         root.file_name()
             .and_then(std::ffi::OsStr::to_str)
