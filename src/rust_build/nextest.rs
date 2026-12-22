@@ -211,6 +211,44 @@ pub(super) fn requested(args: &[OsString]) -> bool {
     args.get(channel).is_some_and(|arg| arg == "nextest")
 }
 
+fn list(
+    nextest: &mut Command,
+    args: &[OsString],
+    store: &Store,
+    channel: Option<&str>,
+    offline: bool,
+) -> Result<i32> {
+    ensure!(
+        choice(args, "--list-type") == Some(OsStr::new("binaries-only"))
+            && choice(args, "--message-format") == Some(OsStr::new("json"))
+            && choice(args, "--binaries-metadata").is_none(),
+        "managed discovery expects --list-type binaries-only --message-format json"
+    );
+    let generation = tempfile::Builder::new()
+        .prefix("suite-")
+        .tempdir_in(&store.path)?;
+    let dir = generation.path();
+    fs::write(dir.join("owner"), OWNER)?;
+    fs::write(dir.join(super::OUTPUT_MARKER), super::OUTPUT_TAG)?;
+    let request = request(args, channel)?;
+    let held = managed_toolchain::acquire(request.clone(), offline)?;
+    let selection = RunnerToolchain {
+        request,
+        root: held.root().to_path_buf(),
+    };
+    fs::write(dir.join("toolchain.json"), serde_json::to_vec(&selection)?)?;
+    nextest
+        .env(INSTALLATION, held.root())
+        .env(CHILD, dir)
+        .env("CARGO_TARGET_DIR", dir)
+        .env("CARGO_BUILD_BUILD_DIR", dir);
+    let result = status(nextest)?;
+    if result == 0 {
+        store.activate(generation)?;
+    }
+    Ok(result)
+}
+
 pub(super) fn run(input: &[OsString]) -> Result<i32> {
     ensure!(
         Path::new(crate::runtime_requirements::profile::SESSION).is_file(),
@@ -270,37 +308,7 @@ pub(super) fn run(input: &[OsString]) -> Result<i32> {
             )?,
         );
     match command {
-        "list" => {
-            ensure!(
-                choice(args, "--list-type") == Some(OsStr::new("binaries-only"))
-                    && choice(args, "--message-format") == Some(OsStr::new("json"))
-                    && choice(args, "--binaries-metadata").is_none(),
-                "managed discovery expects --list-type binaries-only --message-format json"
-            );
-            let generation = tempfile::Builder::new()
-                .prefix("suite-")
-                .tempdir_in(&store.path)?;
-            let dir = generation.path();
-            fs::write(dir.join("owner"), OWNER)?;
-            fs::write(dir.join(super::OUTPUT_MARKER), super::OUTPUT_TAG)?;
-            let request = request(args, channel)?;
-            let held = managed_toolchain::acquire(request.clone(), offline)?;
-            let selection = RunnerToolchain {
-                request,
-                root: held.root().to_path_buf(),
-            };
-            fs::write(dir.join("toolchain.json"), serde_json::to_vec(&selection)?)?;
-            nextest
-                .env(INSTALLATION, held.root())
-                .env(CHILD, dir)
-                .env("CARGO_TARGET_DIR", dir)
-                .env("CARGO_BUILD_BUILD_DIR", dir);
-            let result = status(&mut nextest)?;
-            if result == 0 {
-                store.activate(generation)?;
-            }
-            Ok(result)
-        }
+        "list" => list(&mut nextest, args, &store, channel, offline),
         "run" => {
             let meta = choice(args, "--binaries-metadata")
                 .context("managed run requires --binaries-metadata")?;
