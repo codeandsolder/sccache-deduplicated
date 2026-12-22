@@ -368,7 +368,7 @@ run_update() (
     local channel
     channel=$(mktemp -d "$root/channel.XXXXXXXX")
     mkfifo "$channel/in" "$channel/out"
-    "$updater" --fleet-participant "$role" "$(cat /proc/sys/kernel/random/uuid)" <"$channel/in" >"$channel/out" &
+    "$updater" --fleet-participant "$role" "$(cat /proc/sys/kernel/random/uuid)" "$@" <"$channel/in" >"$channel/out" &
     pid=$!
     exec {input}>"$channel/in"
     exec {output}<"$channel/out"
@@ -642,6 +642,65 @@ wire_disconnect() (
 )
 wire_build="$root/cache/$tag/build.txt"
 cp "$wire_build" "$root/same-wire-build"
+# Same-contract updates admit only the qualified runtime bytes on hosts with
+# an existing image. All these cases execute the real same-wire participant.
+(
+    reset_generation
+    touch "$root/services/"{sccache-local.service,sccache-dist-worker.service,sccache-dist-scheduler.service}
+    stage="$root/state/launcher-generations/$sha"
+    runtime=/usr/local/bin/sccache-runtime
+    image=/etc/sccache/runtime-image
+    mkdir -p /usr/local/bin
+    printf 'previous runtime\n' > "$runtime"; chmod 755 "$runtime"
+    printf 'sha256:%064d\n' 1 > "$image"; chmod 644 "$image"
+    printf 'retained CAS\n' > /var/lib/unchanged-cas
+    old_runtime=$(sha256sum "$runtime" | cut -d' ' -f1)
+    new_runtime=$(printf 'qualified runtime\n' | sha256sum | cut -d' ' -f1)
+    printf 'runtime_launcher_sha256=%s\n' "$new_runtime" >> "$wire_build"
+    (cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
+    refuse_stage() {
+        if run_update "$@" > "$root/same-contract-refusal.log" 2>&1; then exit 1; fi
+        unchanged
+        [[ ! -e "$root/service-log" && $(sha256sum "$runtime" | cut -d' ' -f1) == "$old_runtime" ]]
+    }
+    # Missing stage or implicit latest must fail before touching a service.
+    refuse_stage "$tag"
+    install -d -m 0700 "$stage"
+    printf 'qualified runtime\n' > "$stage/runtime"; chmod 600 "$stage/runtime"
+    printf 'runtime %s %s\n' "$old_runtime" "$new_runtime" > "$stage/manifest"; chmod 600 "$stage/manifest"
+    refuse_stage
+    # A self-consistent root-owned stage is not proof of qualified bytes.
+    printf 'unqualified runtime\n' > "$stage/runtime"
+    wrong=$(sha256sum "$stage/runtime" | cut -d' ' -f1)
+    printf 'runtime %s %s\n' "$old_runtime" "$wrong" > "$stage/manifest"
+    refuse_stage "$tag"
+    printf 'qualified runtime\n' > "$stage/runtime"
+    printf 'runtime %s %s\n' "$old_runtime" "$new_runtime" > "$stage/manifest"
+    mv "$image" "$root/held-selector"
+    refuse_stage "$tag"
+    [[ ! -e "$image" ]]
+    mv "$root/held-selector" "$image"
+    printf 'profile %s %s\n' "$old_runtime" "$new_runtime" >> "$stage/manifest"
+    refuse_stage "$tag"
+    sed -i '$d' "$stage/manifest"; chmod 600 "$stage/manifest"
+    # Fail after the new ELF, launcher and receipt were switched, before commit.
+    rm -f "$root/published-before-failure"; touch "$root/fail-state"
+    if run_update "$tag" > "$root/same-contract-abort.log" 2>&1; then exit 1; fi
+    [[ -f "$root/published-before-failure" && ! -e "$root/fail-state" ]]
+    unchanged
+    [[ $(sha256sum "$runtime" | cut -d' ' -f1) == "$old_runtime" &&
+       $(</etc/sccache/update-state/state) == ready\ * ]]
+    run_update "$tag" > "$root/same-contract-commit.log" 2>&1
+    cmp "$runtime" "$stage/runtime"
+    jq -e --arg sha "$sha" '.source_sha == $sha and .dist_protocol == "5" and .rollout_epoch == "6"' "$root/state/release.json" >/dev/null
+    [[ $(<"$image") == "sha256:$(printf '%064d' 1)" && $(</var/lib/unchanged-cas) == 'retained CAS' &&
+       ! -e /etc/sccache/update-state/protocol-stopped && ! -e /usr/local/bin/rustup &&
+       ! -e /usr/local/libexec/sccache-runtime-profile-service ]]
+    rm -f -- "$runtime" "$image"
+    rm -rf -- "$stage"
+)
+cp "$root/same-wire-build" "$wire_build"
+echo 'Same-wire managed runtime staged, qualified, rolled back and committed without changing epochs or roles'
 sed -i 's/^dist_protocol=5$/dist_protocol=6/;s/^migration_requirements=legacy-6$/migration_requirements=legacy-6,host-config-six,wire-six/' "$wire_build"
 (cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
 # The installed receipt, not a preconfigured candidate epoch, allocates 7.
