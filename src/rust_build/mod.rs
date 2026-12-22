@@ -1,6 +1,7 @@
 //! The native Rust build frontend is linked into sccache itself. It resolves
 //! the workspace, holds one artifact lease and submits actual rustc requests.
-//! No external Cargo process, Cargo job queue or Cargo fingerprint database.
+//! Ordinary builds use no external Cargo process, job queue or fingerprint database.
+//! Public resolved metadata uses the exact managed Cargo to expose its stable sources.
 mod cargo_inspect;
 mod clippy_metadata;
 mod destination;
