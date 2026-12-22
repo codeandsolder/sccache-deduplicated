@@ -186,16 +186,7 @@ impl<'a> ResultPlan<'a> {
             relocation: None,
             dep_info: None,
         };
-        for (index, blob) in [manifest.stdout, manifest.stderr].into_iter().enumerate() {
-            if let Some(blob) = blob {
-                plan.pending.push(PendingBlob {
-                    blob,
-                    existing: None,
-                    target: FileTarget::Diagnostic(index),
-                });
-                plan.diagnostics[index] = Some(ResultTarget::buffered(blob)?);
-            }
-        }
+        plan.add_diagnostics(manifest)?;
         for (name, artifact) in &manifest.outputs {
             let Some(path) = destinations.get(name) else {
                 continue;
@@ -283,6 +274,20 @@ impl<'a> ResultPlan<'a> {
             "worker result is missing planned dep-info"
         );
         Ok(plan)
+    }
+
+    fn add_diagnostics(&mut self, manifest: &ResultManifest) -> Result<()> {
+        for (index, blob) in [manifest.stdout, manifest.stderr].into_iter().enumerate() {
+            if let Some(blob) = blob {
+                self.pending.push(PendingBlob {
+                    blob,
+                    existing: None,
+                    target: FileTarget::Diagnostic(index),
+                });
+                self.diagnostics[index] = Some(ResultTarget::buffered(blob)?);
+            }
+        }
+        Ok(())
     }
 
     fn plan_dep_info(

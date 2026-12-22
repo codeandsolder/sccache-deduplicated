@@ -3244,7 +3244,7 @@ async fn execute_split_link(
         let admission = client.acquire_preparation().await?;
         crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
         let preparation = native.clone();
-        let dep_path = dep_info.map(|dep| dep.path.to_owned());
+        let dep_path = dep_info.map(|dep| dep.path.clone());
         let (link, link_plan, artifact, dep_text) = admission
             .scope(super::preparation::blocking(pool, move || {
                 let (mut link_plan, artifact) =
@@ -3317,10 +3317,6 @@ fn record_compiler_stage(
     })
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Keep native dispatch and delivery in one orchestration scope"
-)]
 pub(super) async fn compile(
     invocation: NativePreparation,
     preparation: super::preparation::Admission,
