@@ -1,20 +1,66 @@
 //! Package-manager-independent workspace inspection and source formatting.
 use super::RustBuildArgs;
 use anyhow::{Context, Result, ensure};
-use sccache_rust_build::Workspace;
-use sccache_rust_build::WorkspaceMetadata;
-use sccache_rust_build::settings;
+use sccache_rust_build::{Manifest, Workspace, WorkspaceMetadata, settings};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 pub(super) fn write(value: &WorkspaceMetadata) -> Result<i32> {
     serde_json::to_writer(io::stdout().lock(), value)?;
     println!();
     Ok(0)
+}
+
+/// `cargo fmt --all` also visits workspace members of external path dependencies.
+/// Resolve manifests only, never registry packages or build graphs.
+fn format_packages(
+    workspace: &Workspace,
+    selected: &[PathBuf],
+    recursive: bool,
+) -> Result<BTreeMap<PathBuf, Arc<Manifest>>> {
+    let mut packages = BTreeMap::new();
+    let mut pending = BTreeSet::new();
+    let add = |workspace: &Workspace,
+               roots: &[PathBuf],
+               packages: &mut BTreeMap<_, _>,
+               pending: &mut BTreeSet<PathBuf>|
+     -> Result<()> {
+        for root in roots {
+            let manifest = workspace.package(root)?;
+            if recursive {
+                pending.extend(
+                    manifest
+                        .dependencies
+                        .iter()
+                        .filter_map(|dep| dep.path.clone()),
+                );
+            }
+            packages.insert(root.clone(), manifest);
+        }
+        Ok(())
+    };
+    add(workspace, selected, &mut packages, &mut pending)?;
+    while let Some(path) = pending.pop_first() {
+        if packages.contains_key(&path) {
+            continue;
+        }
+        let manifest = path.join("Cargo.toml");
+        if !manifest.try_exists()? {
+            continue;
+        }
+        let root = path.canonicalize()?;
+        if packages.contains_key(&root) {
+            continue;
+        }
+        let external = Workspace::discover(&manifest)?;
+        add(&external, &external.members, &mut packages, &mut pending)?;
+    }
+    Ok(packages)
 }
 
 pub(super) fn format_sources(
@@ -26,8 +72,7 @@ pub(super) fn format_sources(
     let root = installation.context("formatting requires a managed Rust installation")?;
     let executable = settings::installation_tool(&root.canonicalize()?, "rustfmt")?;
     let mut formatted = BTreeSet::new();
-    for root in selected {
-        let manifest = workspace.package(root)?;
+    for manifest in format_packages(workspace, selected, args.format_all)?.into_values() {
         let paths = manifest
             .targets
             .iter()
@@ -44,10 +89,117 @@ pub(super) fn format_sources(
             .current_dir(&manifest.root)
             .arg("--edition")
             .arg(&manifest.package.edition)
+            .args(args.format_check.then_some("--check"))
             .args(&args.trailing)
             .args(paths)
             .status()?;
         ensure!(status.success(), "rustfmt exited with {status}");
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{ffi::OsString, fs};
+
+    fn parse(words: &[&str]) -> Result<RustBuildArgs> {
+        Ok(RustBuildArgs::parse_native(
+            words.iter().map(OsString::from).collect(),
+        )?)
+    }
+
+    #[test]
+    fn native_fmt_check_selection_and_passthrough() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        for (dir, dependency) in [
+            ("a", ""),
+            ("b", "[dependencies]\nc = {path = '../../outside/c'}"),
+            ("../outside/c", "[workspace]"),
+        ] {
+            let path = root.join("ws").join(dir);
+            fs::create_dir_all(path.join("src"))?;
+            let name = path
+                .file_name()
+                .context("missing crate name")?
+                .to_string_lossy();
+            fs::write(
+                path.join("Cargo.toml"),
+                format!(
+                    "[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n{dependency}\n"
+                ),
+            )?;
+            fs::write(path.join("src/lib.rs"), "pub fn example() {}\n")?;
+        }
+        let manifest = root.join("ws/Cargo.toml");
+        fs::write(
+            &manifest,
+            "[workspace]\nmembers=['a','b']\ndefault-members=['a']\nresolver='3'\n",
+        )?;
+        let workspace = Workspace::discover(&manifest)?;
+        let names = |args: &RustBuildArgs| -> Result<BTreeSet<String>> {
+            Ok(
+                format_packages(&workspace, &args.selected(&workspace)?, args.format_all)?
+                    .values()
+                    .map(|m| m.package.name.clone())
+                    .collect(),
+            )
+        };
+        let args = parse(&["cargo", "+nightly-2026-12-17", "fmt", "--all", "--check"])?;
+        assert_eq!(
+            names(&args)?,
+            BTreeSet::from(["a".into(), "b".into(), "c".into()])
+        );
+        assert!(args.format_check);
+        assert!(args.trailing.is_empty());
+        let ordinary = parse(&["cargo", "fmt"])?;
+        assert_eq!(names(&ordinary)?, BTreeSet::from(["a".into()]));
+        assert!(!ordinary.format_check);
+        let explicit = parse(&["cargo", "fmt", "-p", "b", "--", "--check"])?;
+        assert_eq!(names(&explicit)?, BTreeSet::from(["b".into()]));
+        assert_eq!(explicit.trailing, [OsString::from("--check")]);
+        assert!(!explicit.format_check);
+        assert!(parse(&["cargo", "build", "--check"]).is_err());
+        assert!(parse(&["cargo", "test", "--all"]).is_err());
+        // Use the real Rustfmt from the test toolchain, not a command recorder.
+        let locate = Command::new("rustup").args(["which", "rustfmt"]).output()?;
+        ensure!(
+            locate.status.success(),
+            "test toolchain must have rustfmt installed: {}",
+            String::from_utf8_lossy(&locate.stderr)
+        );
+        let executable = PathBuf::from(String::from_utf8(locate.stdout)?.trim());
+        let installation = executable
+            .parent()
+            .and_then(Path::parent)
+            .context("rustfmt installation root")?;
+        let format = |options: &RustBuildArgs| {
+            format_sources(
+                &workspace,
+                &options.selected(&workspace)?,
+                options,
+                Some(installation),
+            )
+        };
+        let dirty = root.join("ws/b/src/lib.rs");
+        let external = root.join("outside/c/src/lib.rs");
+        let bad = "pub fn example( ) {  }\n";
+        fs::write(&dirty, bad)?;
+        assert!(format(&args).is_err());
+        assert_eq!(fs::read_to_string(&dirty)?, bad);
+        assert!(format(&explicit).is_err());
+        assert_eq!(fs::read_to_string(&dirty)?, bad);
+        assert_eq!(format(&ordinary)?, 0);
+        assert_eq!(fs::read_to_string(&dirty)?, bad);
+        assert_eq!(format(&parse(&["cargo", "fmt", "-p", "b"])?)?, 0);
+        fs::write(&external, bad)?;
+        assert!(format(&args).is_err());
+        assert_eq!(fs::read_to_string(&external)?, bad);
+        assert_eq!(format(&parse(&["cargo", "fmt", "--all"])?)?, 0);
+        assert_eq!(fs::read_to_string(&dirty)?, "pub fn example() {}\n");
+        assert_eq!(fs::read_to_string(&external)?, "pub fn example() {}\n");
+        assert_eq!(format(&args)?, 0);
+        Ok(())
+    }
 }

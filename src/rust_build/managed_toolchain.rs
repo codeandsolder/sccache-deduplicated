@@ -300,7 +300,6 @@ pub(super) fn run_tool(channel: Option<&str>, tool: &str, arguments: &[OsString]
 /// Keep the daemon connection open until the complete runtime attempt exits.
 /// The child receives the same immutable root for both planning and execution.
 pub(super) fn run_runtime(arguments: &[OsString]) -> Result<i32> {
-    use clap::Parser as _;
     use std::os::unix::process::ExitStatusExt as _;
     let script = arguments.first().context("missing runtime launcher")?;
     let attempt = arguments.get(1).context("missing runtime attempt")?;
@@ -322,7 +321,7 @@ pub(super) fn run_runtime(arguments: &[OsString]) -> Result<i32> {
     let native_args = std::iter::once(OsString::from("sccache"))
         .chain(runtime_args[separator + 2..].iter().cloned())
         .collect();
-    let args = RustBuildArgs::try_parse_from(super::normalize_toolchain_prefix(native_args))?;
+    let args = RustBuildArgs::parse_native(native_args)?;
     ensure!(
         args.rustc.is_none(),
         "managed runtime does not accept an unmanaged --rustc"
