@@ -229,6 +229,22 @@ impl SourceDigestCache {
         self.catalog_reuse.snapshot()
     }
 
+    /// Resolve only a verified installation-catalog entry. A normal file
+    /// digest, even one in the read-through memo, is not an attestation.
+    /// # Errors
+    /// Returns an error if the opened file is invalid or changes.
+    pub fn attested_file(&self, path: &Path) -> Result<Option<BlobRef>> {
+        if self.catalog_paths.is_empty() && self.attested.get().is_none_or(BTreeMap::is_empty) {
+            return Ok(None);
+        }
+        let (path, file, version) = open_installed(path)?;
+        self.catalog_digest(&DigestInput {
+            path: &path,
+            file: &file,
+            version: &version,
+        })
+    }
+
     /// Hash an installed regular file through the same memo used by mapped
     /// tree capture. Resolve source links before checking the file version.
     /// # Errors
@@ -1222,6 +1238,9 @@ mod tests {
                 id: ContentId::of(b"original"),
                 size: 8,
             };
+            let admission = SourceDigestCache::default().with_catalogs(vec![catalog_path.clone()]);
+            assert_eq!(admission.attested_file(&path)?, Some(expected));
+            assert!(admission.attested_file(&alternate)?.is_none());
             let warm: DescriptorDigestProvider =
                 Arc::new(move |files, _| Ok(vec![expected; files.len()]));
             let warm_cache = SourceDigestCache::default()
@@ -1247,6 +1266,7 @@ mod tests {
             assert!(cold_cache.attested.get().is_none());
             assert_eq!(cold_cache.catalog_hits(), (0, 0));
             fs::write(&path, b"changed!")?;
+            assert!(admission.attested_file(&path)?.is_none());
             assert_eq!(
                 cold_cache.file_digest(&path)?.id,
                 ContentId::of(b"changed!")
@@ -1274,6 +1294,7 @@ mod tests {
             let cache =
                 SourceDigestCache::new(NonZeroUsize::MIN).with_descriptor_provider(Some(provider));
             let initial = cache.file_digest(&path)?;
+            assert!(cache.attested_file(&path)?.is_none());
             assert_eq!(initial.id, ContentId::of(b"version1"));
             assert_eq!(cache.file_digest(&path)?, initial);
             assert_eq!(calls.load(Ordering::Relaxed), 1);

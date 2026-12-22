@@ -361,17 +361,40 @@ pub(super) async fn qualify<T: CommandCreatorSync>(
         }
         return Ok(());
     };
-    if hasher.managed_identity.is_none()
-        && native
-            .managed_compiler_identity(&hasher.executable)?
-            .is_none()
-    {
-        debug!("registry leaf: compiler is not a qualified installation");
-        return Ok(());
-    }
     let native = native.clone();
-    match super::super::preparation::blocking(context.pool, move || candidate.authenticate(native))
-        .await?
+    let leased = hasher.managed_identity.is_some();
+    let executable = hasher.executable.clone();
+    let sysroot = hasher.sysroot.clone();
+    let environment = super::compiler_execution_environment(
+        &context.env_vars,
+        &std::collections::HashSet::new(),
+        &hasher.parsed_args.crate_name,
+        false,
+    );
+    match super::super::preparation::blocking(context.pool, move || {
+        if !leased && native.managed_compiler_identity(&executable)?.is_none() {
+            if !native.peer_attests_file(&executable)? {
+                debug!("registry leaf: compiler is not a qualified installation");
+                return Ok(None);
+            }
+            // The executable alone is not the selected implementation: upstream
+            // rustc delegates compilation to its dynamically loaded driver.
+            let files = super::native_rust_compiler_files(
+                &executable,
+                &sysroot,
+                &candidate.root,
+                &environment,
+            )?;
+            for file in files.iter().filter(|path| path.as_path() != executable) {
+                if !native.peer_attests_file(file)? {
+                    debug!("registry leaf: a compiler implementation file is not attested");
+                    return Ok(None);
+                }
+            }
+        }
+        candidate.authenticate(native)
+    })
+    .await?
     {
         Ok(Some(native)) => {
             debug!("registry leaf: authenticated nested compiler request");
