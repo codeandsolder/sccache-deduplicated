@@ -21,6 +21,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+mod nextest;
 mod script_inputs;
 use script_inputs::{DependencySet, ScriptInputs, dependency_set};
 
@@ -944,7 +945,12 @@ impl<'a> Planner<'a> {
         let tag = self.compiler_tag(compiler)?;
         let spec = self.target(unit, target);
         let directory = if test {
-            self.final_root.join("tests")
+            self.final_root
+                .join(if self.options.has(crate::PlanFlag::NextestInventory) {
+                    "deps"
+                } else {
+                    "tests"
+                })
         } else if spec.kind == TargetKind::Example {
             self.final_root.join("examples")
         } else {
@@ -1226,8 +1232,14 @@ impl<'a> Planner<'a> {
                 false,
             ),
         };
-        let directory = self.intermediate.join("scripts").join(tag);
-        let out = directory.join("out");
+        let directory = self.intermediate.join("scripts").join(&tag);
+        // Nextest runs the already-built harness in a later process. Keep only
+        // generated data, not compiler intermediates or captured diagnostics.
+        let out = if self.options.has(crate::PlanFlag::NextestInventory) {
+            self.final_root.join("build").join(tag).join("out")
+        } else {
+            directory.join("out")
+        };
         let mut outputs = vec![out.clone()];
         let capture = process.then(|| {
             let capture = ScriptCapture {

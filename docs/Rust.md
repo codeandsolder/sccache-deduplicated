@@ -204,6 +204,12 @@ implicit or unclassified output roles, and conflicting candidates stay
 content-sensitive. Missing evidence must never authorize test exclusion. The journal is an observation input for the native test-impact
 runner, not a separate compiler cache or a complete-run attestation.
 
+## Managed Nextest discovery in CI
+
+Inside a managed Linux runtime, the native Cargo entrypoint supports the canonical provider's pinned Nextest 0.9.154 `list --list-type binaries-only --message-format json` and `run --binaries-metadata FILE`. Nextest chooses the package/target/filter scope, reads the resolved package graph, and consumes actual native compiler publications. Its Cargo and compiler subprocesses use the managed frontend; there is no stock Cargo build. This route does not implement other plugins or standalone Nextest outside a leased runtime.
+
+Set an isolated `CARGO_TARGET_DIR` per independent suite. The caller owns its directory and metadata file; the bridge owns only its marked `sccache-nextest` child. A successful list replaces the previous inventory under that target. Failed lists do not discard the last successful inventory. Prebuilt runs retain build-script data, runtime libraries and integration-test child executables. Ordinary compiler intermediates still expire with the compiler lease. Doctests remain a separate `cargo test --doc` pass.
+
 ## Authoritative Nextest observation
 
 The native observer understands the structured `libtest-json-plus` 0.1

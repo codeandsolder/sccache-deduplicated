@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Field acceptance for the published plain-suite consumer. Builds must run
+# through the managed frontend; the real pinned Nextest owns discovery/run.
+set -euo pipefail
+[[ $# == 3 && -x "$1" && -x "$2" && ! -e "$3" ]] || {
+    echo 'Usage: test-native-nextest ABSOLUTE_CARGO ABSOLUTE_0.9.154_CARGO_NEXTEST NEW_DIR' >&2
+    exit 64
+}
+[[ -f /run/sccache-runtime-session ]] || { echo 'Managed runtime required' >&2; exit 69; }
+cargo=$(realpath -- "$1")
+nextest=$(realpath -- "$2")
+root=$(realpath -m -- "$3")
+[[ $("$nextest" nextest --version) == "cargo-nextest 0.9.154 "* ]] || exit 69
+mkdir "$root"
+cd "$root"
+mkdir -p fixture/src fixture/tests bin target
+ln -s "$nextest" bin/cargo-nextest
+export PATH="$root/bin:$PATH" CARGO_TARGET_DIR="$root/target" CARGO_BUILD_BUILD_DIR="$root/target"
+cd fixture
+printf '%s\n' '[toolchain]' 'channel="nightly-2026-12-17"' > rust-toolchain.toml
+cat > Cargo.toml <<'TOML'
+[package]
+name = "native-nextest"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+TOML
+printf '%s\n' 'version = 4' '[[package]]' 'name = "native-nextest"' 'version = "0.1.0"' > Cargo.lock
+cat > build.rs <<'RUST'
+fn main() {
+    let dir = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(std::path::Path::new(&dir).join("from-build-script"), "retained").unwrap();
+    println!("cargo::rustc-env=DISCOVERY_MARKER=nextest");
+}
+RUST
+printf '%s\n' '#[test] fn unit_witness() { assert_eq!(2 + 2, 4); }' > src/lib.rs
+printf '%s\n' 'fn main() { println!("real child"); }' > src/main.rs
+cat > tests/publications.rs <<'RUST'
+#[test]
+fn generated_and_child_are_live() {
+    let path = std::path::Path::new(env!("OUT_DIR")).join("from-build-script");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "retained");
+    assert_eq!(std::env::var("DISCOVERY_MARKER").unwrap(), "nextest");
+    let child = std::process::Command::new(std::env::var_os("CARGO_BIN_EXE_native-nextest").unwrap()).output().unwrap();
+    assert!(child.status.success());
+    assert_eq!(child.stdout, b"real child\n");
+}
+#[test]
+#[ignore]
+fn explicitly_ignored() { assert_eq!(env!("CARGO_PKG_NAME"), "native-nextest"); }
+RUST
+# The canonical script opens this file before starting the build. Its target
+# is not empty and must not be claimed or erased by the child compilation.
+meta=$(mktemp "$CARGO_TARGET_DIR/.nextest-binaries.XXXXXXXX")
+common=(--locked --workspace --user-config-file none --list-type binaries-only --message-format json)
+"$cargo" nextest list "${common[@]}" > "$meta"
+jq -e '(.["rust-binaries"]|keys|sort) == ["native-nextest", "native-nextest::bin/native-nextest", "native-nextest::publications"] and ((.["rust-build-meta"]["non-test-binaries"]|length) == 1)' "$meta" >/dev/null
+jq -er '.["rust-binaries"][]["binary-path"]' "$meta" |
+    while IFS= read -r executable; do [[ -x "$executable" ]]; done
+run=(nextest run --binaries-metadata "$meta" --user-config-file none --ignore-default-filter --no-fail-fast --no-tests=fail)
+"$cargo" "${run[@]}" --run-ignored default
+"$cargo" "${run[@]}" --run-ignored only -E 'test(=explicitly_ignored)'
+[[ -s $meta ]]
+

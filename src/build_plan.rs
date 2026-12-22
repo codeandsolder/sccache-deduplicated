@@ -87,7 +87,7 @@ fn stage_publication(
 /// any destination. Each name changes atomically; an unreadable or changed
 /// source cannot leave a partial publication, and source/destination aliases
 /// cannot feed newly published bytes into a later copy.
-fn publish(artifacts: &[ArtifactPublication]) -> Result<()> {
+pub(crate) fn publish(artifacts: &[ArtifactPublication]) -> Result<()> {
     let mut directories = StageDirectories::default();
     let staged = artifacts
         .iter()
