@@ -151,7 +151,7 @@ jobs:
         run: rustup toolchain install ${{ steps.identity.outputs.toolchain }} --profile minimal
       - name: Setup mandatory sccache
         if: steps.restore.outputs.cache-hit != 'true'
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@5c06a61c68108f1122f95386e1ef149cdda44a3d # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@536673a07e9049b6c541d19cd1687be5f5555cb3 # ci-release
         with:
           rust-toolchain: ${{ steps.identity.outputs.toolchain }}
       - name: Produce and link-test the native package
@@ -161,7 +161,7 @@ jobs:
         run: scripts/btls-native-package check "$RUNNER_TEMP/btls-native" x86_64-unknown-linux-gnu
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@5c06a61c68108f1122f95386e1ef149cdda44a3d # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@536673a07e9049b6c541d19cd1687be5f5555cb3 # ci-release
       - name: Save reusable native package
         if: steps.restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -234,7 +234,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install ${{ steps.protocol.outputs.rust_toolchain }} --profile minimal
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@5c06a61c68108f1122f95386e1ef149cdda44a3d # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@536673a07e9049b6c541d19cd1687be5f5555cb3 # ci-release
         with:
           rust-toolchain: "${{ steps.protocol.outputs.rust_toolchain }}"
 
@@ -288,7 +288,7 @@ jobs:
 
       - name: Finalize mandatory sccache before transferring binaries
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@5c06a61c68108f1122f95386e1ef149cdda44a3d # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@536673a07e9049b6c541d19cd1687be5f5555cb3 # ci-release
 
   build:
     needs: [prepare, btls-native]
@@ -347,7 +347,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install ${{ steps.protocol.outputs.rust_toolchain }} --profile minimal
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@5c06a61c68108f1122f95386e1ef149cdda44a3d # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@536673a07e9049b6c541d19cd1687be5f5555cb3 # ci-release
         with:
           rust-toolchain: "${{ steps.protocol.outputs.rust_toolchain }}"
 
@@ -410,7 +410,7 @@ jobs:
 
       - name: Finalize mandatory sccache before transferring binaries
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@5c06a61c68108f1122f95386e1ef149cdda44a3d # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@536673a07e9049b6c541d19cd1687be5f5555cb3 # ci-release
 
       - name: Upload native executable
         id: upload_native_binary
@@ -485,7 +485,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install ${{ steps.protocol.outputs.rust_toolchain }} --profile minimal
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@5c06a61c68108f1122f95386e1ef149cdda44a3d # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@536673a07e9049b6c541d19cd1687be5f5555cb3 # ci-release
         with:
           rust-toolchain: "${{ steps.protocol.outputs.rust_toolchain }}"
 
@@ -509,7 +509,7 @@ jobs:
           env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS scripts/build-scheduler-dashboard.sh release "$target_dir/dashboard-tools/wasm-bindgen" "$target_dir/dashboard-tools/stylance"
       - name: Finalize mandatory sccache before transferring binaries
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@5c06a61c68108f1122f95386e1ef149cdda44a3d # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@536673a07e9049b6c541d19cd1687be5f5555cb3 # ci-release
 
       - name: Upload dashboard assets
         id: upload_dashboard_assets
@@ -540,7 +540,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
         id: rust
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@5c06a61c68108f1122f95386e1ef149cdda44a3d # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@536673a07e9049b6c541d19cd1687be5f5555cb3 # ci-release
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           transfer-cache: false
@@ -583,7 +583,7 @@ jobs:
 
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@5c06a61c68108f1122f95386e1ef149cdda44a3d # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@536673a07e9049b6c541d19cd1687be5f5555cb3 # ci-release
 
       - name: Preserve verified build bundle
         id: upload_verified_bundle
