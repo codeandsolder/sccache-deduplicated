@@ -1,6 +1,6 @@
 //! Package-manager-independent workspace inspection and source formatting.
 use super::RustBuildArgs;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use sccache_rust_build::{Manifest, Workspace, WorkspaceMetadata, settings};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -72,6 +72,7 @@ pub(super) fn format_sources(
     let root = installation.context("formatting requires a managed Rust installation")?;
     let executable = settings::installation_tool(&root.canonicalize()?, "rustfmt")?;
     let mut formatted = BTreeSet::new();
+    let mut code = 0;
     for manifest in format_packages(workspace, selected, args.format_all)?.into_values() {
         let paths = manifest
             .targets
@@ -93,14 +94,20 @@ pub(super) fn format_sources(
             .args(&args.trailing)
             .args(paths)
             .status()?;
-        ensure!(status.success(), "rustfmt exited with {status}");
+        if code == 0 && !status.success() {
+            use std::os::unix::process::ExitStatusExt as _;
+            code = status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(1));
+        }
     }
-    Ok(0)
+    Ok(code)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::ensure;
     use std::{ffi::OsString, fs};
 
     fn parse(words: &[&str]) -> Result<RustBuildArgs> {
@@ -186,15 +193,15 @@ mod tests {
         let external = root.join("outside/c/src/lib.rs");
         let bad = "pub fn example( ) {  }\n";
         fs::write(&dirty, bad)?;
-        assert!(format(&args).is_err());
+        assert_eq!(format(&args)?, 1);
         assert_eq!(fs::read_to_string(&dirty)?, bad);
-        assert!(format(&explicit).is_err());
+        assert_eq!(format(&explicit)?, 1);
         assert_eq!(fs::read_to_string(&dirty)?, bad);
         assert_eq!(format(&ordinary)?, 0);
         assert_eq!(fs::read_to_string(&dirty)?, bad);
         assert_eq!(format(&parse(&["cargo", "fmt", "-p", "b"])?)?, 0);
         fs::write(&external, bad)?;
-        assert!(format(&args).is_err());
+        assert_eq!(format(&args)?, 1);
         assert_eq!(fs::read_to_string(&external)?, bad);
         assert_eq!(format(&parse(&["cargo", "fmt", "--all"])?)?, 0);
         assert_eq!(fs::read_to_string(&dirty)?, "pub fn example() {}\n");
