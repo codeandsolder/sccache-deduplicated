@@ -13,6 +13,7 @@ mod managed_toolchain;
 ))]
 pub use managed_toolchain::qualify_leased_planner;
 mod metadata;
+mod tree;
 
 use crate::{build_plan, commands::CompileSession, config::Config};
 use anyhow::{Context, Result, ensure};
@@ -41,6 +42,7 @@ pub enum Mode {
     Run,
     Doc,
     Metadata,
+    Tree,
     GenerateLockfile,
     Update,
     Fmt,
@@ -76,6 +78,8 @@ impl CargoColor {
 pub struct RustBuildArgs {
     #[arg(value_enum)]
     pub mode: Mode,
+    #[command(flatten)]
+    tree: tree::TreeOptions,
     #[arg(long)]
     toolchain: Option<String>,
     #[arg(short = 'v', long, action = clap::ArgAction::Count)]
@@ -191,6 +195,12 @@ impl RustBuildArgs {
             return Err(Self::command().error(
                 clap::error::ErrorKind::ArgumentConflict,
                 "--filter-platform requires metadata",
+            ));
+        }
+        if parsed.mode != Mode::Tree && parsed.tree != tree::TreeOptions::default() {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "tree display options require cargo tree",
             ));
         }
         Ok(parsed)
@@ -598,9 +608,11 @@ fn execute_once(
                 args.packages.is_empty() && args.exclude.is_empty(),
                 "cargo metadata does not support package selection"
             );
-            let installation = cargo_inspect::installation(args, &cwd, import.as_deref())?;
-            return cargo_inspect::metadata(args, installation.root(), import.as_deref());
         }
+    }
+    if args.mode == Mode::Tree || (args.mode == Mode::Metadata && !args.no_deps) {
+        let installation = cargo_inspect::installation(args, &cwd, import.as_deref())?;
+        return cargo_inspect::inspect(args, installation.root(), import.as_deref());
     }
     let WorkspaceSnapshot {
         workspace,
@@ -1239,21 +1251,7 @@ pub fn run_if_requested() -> Option<Result<i32>> {
             let mode = args
                 .get(if first.starts_with('+') { 2 } else { 1 })?
                 .to_str()?;
-            if !matches!(
-                mode,
-                "build"
-                    | "check"
-                    | "fix"
-                    | "test"
-                    | "clippy"
-                    | "run"
-                    | "doc"
-                    | "metadata"
-                    | "generate-lockfile"
-                    | "update"
-                    | "fmt"
-                    | "clean"
-            ) {
+            if Mode::from_str(mode, false).is_err() {
                 return None;
             }
             return Some(parse(args, Purpose::Execute, None));

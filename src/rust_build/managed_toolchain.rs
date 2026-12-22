@@ -86,7 +86,8 @@ fn request(args: &RustBuildArgs, cwd: &Path, settings: &Settings) -> Result<Rele
         .target
         .as_deref()
         .or_else(|| settings.target().map(OsStr::new));
-    if let Some(target) = target
+    if args.mode != Mode::Tree
+        && let Some(target) = target
         && Path::new(target).extension() != Some(OsStr::new("json"))
     {
         targets.insert(
@@ -103,7 +104,7 @@ fn request(args: &RustBuildArgs, cwd: &Path, settings: &Settings) -> Result<Rele
     if args.mode == Mode::Clippy {
         components.extend(["clippy".into(), "cargo".into()]);
     }
-    if args.mode == Mode::Metadata && !args.no_deps {
+    if args.mode == Mode::Tree || (args.mode == Mode::Metadata && !args.no_deps) {
         components.insert("cargo".into());
     }
     if args.mode == Mode::Fmt {
