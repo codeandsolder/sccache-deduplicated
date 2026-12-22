@@ -1,7 +1,9 @@
 #[test]
 fn published_binary_is_runnable() {
-    let binary = env!("CARGO_BIN_EXE_native-plan-fixture");
-    let output = std::process::Command::new(binary)
+    let binary = std::env::var("CARGO_BIN_EXE_native-plan-fixture")
+        .expect("Cargo supplies the binary to the running integration test");
+    assert_eq!(binary, env!("CARGO_BIN_EXE_native-plan-fixture"));
+    let output = std::process::Command::new(&binary)
         .output()
         .unwrap_or_else(|error| panic!("cannot launch {binary}: {error}"));
     assert!(output.status.success());

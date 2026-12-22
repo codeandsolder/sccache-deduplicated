@@ -1702,6 +1702,26 @@ impl<'a> Planner<'a> {
         })
     }
 
+    /// Cargo exposes the package's runnable binaries both to rustc compiling
+    /// an integration test and to the launched test process. Both must point
+    /// into the same publication root, never at an inherited caller alias.
+    fn executable_target_env(
+        &self,
+        unit: usize,
+        target: &Target,
+    ) -> Result<BTreeMap<OsString, OsString>> {
+        let mut env = self.env(unit, target);
+        if target.kind == TargetKind::Test {
+            for (name, &compiler) in &self.binaries[unit] {
+                env.insert(
+                    format!("CARGO_BIN_EXE_{name}").into(),
+                    self.binary_destination(compiler)?.into_os_string(),
+                );
+            }
+        }
+        Ok(env)
+    }
+
     fn compile_action(&self, index: usize) -> Result<PlanAction> {
         let Action::Compile {
             unit,
@@ -1725,19 +1745,11 @@ impl<'a> Planner<'a> {
         } else {
             &self.toolchain.target
         };
-        let mut env = self.env(unit, target);
+        let mut env = self.executable_target_env(unit, target)?;
         let (source, cwd) = self.compiler_source(unit, target);
         let mut args = target_arguments(manifest, target, source, test);
         if test && target.tests.harness {
             args.push("--test".into());
-        }
-        if target.kind == TargetKind::Test {
-            for (name, &compiler) in &self.binaries[unit] {
-                env.insert(
-                    format!("CARGO_BIN_EXE_{name}").into(),
-                    self.binary_destination(compiler)?.into_os_string(),
-                );
-            }
         }
         args.extend([
             "--emit".into(),
@@ -2197,7 +2209,7 @@ impl<'a> Planner<'a> {
             bail!("invalid test compiler")
         };
         let target = self.target(unit, target);
-        let mut env = self.env(unit, target);
+        let mut env = self.executable_target_env(unit, target)?;
         if let Some(output) = self.script_result(unit)? {
             env.extend(output.env.iter().map(|(k, v)| (k.into(), v.into())));
         }
