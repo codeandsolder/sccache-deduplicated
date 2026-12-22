@@ -52,7 +52,7 @@ jobs:
           esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 7b16e112939a6f7b64e60d3287891d60cc225f8d
+          ref: bb4f69dd1e1ec9081afcbe186e9fe902e0762fe5
           fetch-depth: ${{ startsWith(inputs.tier, 'release-') && '0' || (inputs.tier == 'routine' && '2' || '1') }}
           persist-credentials: false
       - name: Checkout exact release qualification policy
@@ -226,7 +226,7 @@ jobs:
               git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- routine
               ;;
             focused)
-              test "$(git rev-parse HEAD)" = "7b16e112939a6f7b64e60d3287891d60cc225f8d"
+              test "$(git rev-parse HEAD)" = "bb4f69dd1e1ec9081afcbe186e9fe902e0762fe5"
               bash scripts/ci-linux-test-suite.sh focused "$TEST_BINARY" "$TEST_FILTER"
               ;;
           esac
