@@ -915,7 +915,7 @@ impl NativeCacheClient {
                     {
                         let _interval = TraceInterval::new(IntervalKind::ResultFinalize);
                         let retained = delivery.retain_groups(&groups, &manifest, &renewal);
-                        retained.and(renewal.finish())?;
+                        renewal.finish_after(retained)?;
                     }
                     let _interval = TraceInterval::new(IntervalKind::ResultInstall);
                     let output = staged.install_action(

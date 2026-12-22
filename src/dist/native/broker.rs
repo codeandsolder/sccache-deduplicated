@@ -324,7 +324,7 @@ fn serve_inner(
                 // Its single join precedes the final completion message even on error.
                 let result =
                     transfer.and_then(|()| delivery.retain_groups(&retained, &manifest, &renewal));
-                result.and(renewal.finish())?;
+                renewal.finish_after(result)?;
                 drop(delivery);
                 send(stream, &Event::Done, policy.max_metadata_bytes)?;
                 return Ok(());

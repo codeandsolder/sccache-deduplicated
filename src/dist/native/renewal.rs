@@ -177,6 +177,13 @@ impl Renewal {
         Ok(result)
     }
 
+    /// Always join, including when a previous delivery phase failed.
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    pub(super) fn finish_after(self, result: Result<()>) -> Result<()> {
+        let joined = self.finish();
+        result.and(joined)
+    }
+
     pub(super) fn finish(self) -> Result<()> {
         crate::http_client::io_runtime()?.block_on(self.finish_async())
     }
