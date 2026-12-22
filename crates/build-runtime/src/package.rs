@@ -530,7 +530,7 @@ impl PackageTransferCost {
 
     /// Estimate raw transfer for a set of currently missing blobs, including
     /// request overhead once per parallel batch. Invalid estimates cannot select an archive.
-    #[must_use]
+    #[must_use = "raw delivery cost determines whether an archive can save time"]
     pub fn raw_transfer_nanoseconds(self, bytes: u128, files: usize) -> Option<u128> {
         if files == 0 || self.validate().is_err() {
             return None;

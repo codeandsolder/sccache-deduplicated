@@ -1493,17 +1493,6 @@ mod transport_tests {
             size,
         });
         let ticket = Ticket([0; 32]);
-        let calls = std::cell::Cell::new(0);
-        let mut discover = async |request: PackageDiscoverRequest| {
-            assert_eq!(request.ticket, ticket);
-            assert_eq!(request.missing, missing[..request.missing.len()]);
-            calls.set(calls.get() + 1);
-            Ok(PackageDiscovery {
-                catalog: Default::default(),
-                owners: BTreeMap::new(),
-                routes: BTreeMap::new(),
-            })
-        };
         let costs = PackageTransferCost::default();
         let boundary = PackageTransferCost {
             raw_parallelism: 2,
@@ -1524,11 +1513,21 @@ mod transport_tests {
             (cheaper, 2, true),
             (boundary, 3, true),
         ] {
-            let before = calls.get();
+            let mut calls = 0;
             let reply =
-                competitive_package_catalog(cost, &missing[..blobs], ticket, &mut discover).await?;
+                competitive_package_catalog(cost, &missing[..blobs], ticket, async |request| {
+                    assert_eq!(request.ticket, ticket);
+                    assert_eq!(request.missing, missing[..blobs]);
+                    calls += 1;
+                    Ok(PackageDiscovery {
+                        catalog: crate::build_runtime::PackageCatalog::default(),
+                        owners: BTreeMap::new(),
+                        routes: BTreeMap::new(),
+                    })
+                })
+                .await?;
             assert_eq!(reply.is_some(), expected);
-            assert_eq!(calls.get() - before, usize::from(expected));
+            assert_eq!(calls, usize::from(expected));
         }
         Ok(())
     }
