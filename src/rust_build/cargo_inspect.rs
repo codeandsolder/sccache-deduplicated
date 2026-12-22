@@ -219,15 +219,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn public_metadata_returns_live_git_paths_and_cargo_edges() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path();
-        let dep = root.join("upstream");
-        let project = root.join("project");
-        let cache = root.join("caller-home");
-        fs::create_dir(&cache)?;
-        package(&dep, "upstream", "[features]\nextra=[]")?;
+    fn git_package(dep: &Path) -> Result<()> {
+        package(dep, "upstream", "[features]\nextra=[]")?;
         for arguments in [
             vec!["init", "-q"],
             vec!["add", "."],
@@ -243,8 +236,20 @@ mod tests {
                 "fixture",
             ],
         ] {
-            output(Command::new("git").current_dir(&dep).args(arguments))?;
+            output(Command::new("git").current_dir(dep).args(arguments))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn public_metadata_returns_live_git_paths_and_cargo_edges() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let dep = root.join("upstream");
+        let project = root.join("project");
+        let cache = root.join("caller-home");
+        fs::create_dir(&cache)?;
+        git_package(&dep)?;
         let url = url::Url::from_directory_path(&dep)
             .map_err(|()| anyhow::anyhow!("invalid fixture git path"))?;
         package(
