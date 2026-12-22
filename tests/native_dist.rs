@@ -3771,6 +3771,10 @@ struct ActionReport {
 
 fn parsed_action_reports(output: &std::process::Output) -> Result<Vec<ActionReport>> {
     let log = String::from_utf8_lossy(&output.stderr);
+    parse_action_log(&log)
+}
+
+fn parse_action_log(log: &str) -> Result<Vec<ActionReport>> {
     let reports = log
         .lines()
         .filter_map(|line| line.split_once("native_action "))
@@ -9590,11 +9594,98 @@ fn verify_compound_filename_contract(
 }
 
 fn native_gcc_cmake_scratch_links(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
-    verify_cmake_scratch_links(fixture, "gcc", &["-flto=1"])
+    verify_cmake_scratch_links(fixture, "gcc", &["-flto=1"])?;
+    verify_generated_cmake_probe(fixture)
 }
 
 fn native_clang_cmake_scratch_links(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     verify_cmake_scratch_links(fixture, "clang", &["-flto", "-fuse-ld=lld"])
+}
+
+/// Exercise `CMake`'s actual two-stage build, rather than inventing the scratch
+/// target name: even two independent configure runs choose different `cmTC` IDs.
+fn verify_generated_cmake_probe(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let source = fixture.cwd.join("cmake-source");
+    fs::create_dir(&source)?;
+    fs::write(
+        source.join("CMakeLists.txt"),
+        r#"cmake_minimum_required(VERSION 3.25)
+project(ObjectProbe C)
+try_compile(PROBE_OK SOURCE_FROM_CONTENT probe.c "int main(void) { return ${PROBE_VALUE}; }"
+  COPY_FILE "${CMAKE_BINARY_DIR}/probe" OUTPUT_VARIABLE PROBE_LOG)
+if(NOT PROBE_OK)
+  message(FATAL_ERROR "${PROBE_LOG}")
+endif()
+file(WRITE "${CMAKE_BINARY_DIR}/probe.log" "${PROBE_LOG}")
+"#,
+    )?;
+    let mut baseline = None;
+    for (name, value) in [
+        ("cold", 42),
+        ("fresh", 42),
+        ("refresh", 42),
+        ("changed", 43),
+    ] {
+        let build = fixture.cwd.join(name);
+        let mut command = fixture.service.command("cmake");
+        configure_cargo_fixture_command(&mut command, fixture.root)?;
+        command
+            .env("SCCACHE_CONF", &fixture.direct)
+            .env("SCCACHE_LOG", "sccache::native_action=info")
+            .args(["--debug-trycompile", "-G", "Unix Makefiles", "-S"])
+            .arg(&source)
+            .arg("-B")
+            .arg(&build)
+            .arg(format!(
+                "-DCMAKE_C_COMPILER={};/usr/bin/gcc",
+                executable::sccache().display()
+            ))
+            .arg("-DCMAKE_C_FLAGS=-g -O0")
+            .arg(format!("-DPROBE_VALUE={value}"));
+        if name == "refresh" {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        let output = command.output()?;
+        ensure!(
+            output.status.success(),
+            "cmake configure failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let log = fs::read_to_string(build.join("probe.log"))?;
+        let reports = parse_action_log(&log)?;
+        ensure!(
+            reports.len() == 2 && reports[1].stage == "Link",
+            "unexpected probe actions: {log}"
+        );
+        let expected = if name == "fresh" { "hit" } else { "worker" };
+        ensure!(
+            reports
+                .iter()
+                .all(|report| report.successful && report.source == expected),
+            "expected {expected}: {log}"
+        );
+        eprintln!("CMake {name}: {reports:?}");
+        let exe = build.join("probe");
+        assert_eq!(Command::new(&exe).status()?.code(), Some(value));
+        let result = (
+            reports
+                .into_iter()
+                .map(|report| report.key)
+                .collect::<Vec<_>>(),
+            fs::read(exe)?,
+        );
+        if let Some((keys, bytes)) = &baseline {
+            if name == "changed" {
+                assert!(result.0.iter().zip(keys).all(|(new, old)| new != old));
+                assert_ne!(&result.1, bytes);
+            } else {
+                assert_eq!((&result.0, &result.1), (keys, bytes));
+            }
+        } else {
+            baseline = Some(result);
+        }
+    }
+    Ok(())
 }
 
 fn verify_cmake_scratch_links(
