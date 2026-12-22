@@ -429,6 +429,7 @@ mod tests {
             project
         );
         assert!(select("metadata", &[], Some("/tmp/cargo")).is_err());
+        assert_eq!(select("tree", &[], Some("nightly-2026-12-03"))?, scanner);
         assert_eq!(select("build", &[], Some("nightly-2026-12-03"))?, project);
         Ok(())
     }
