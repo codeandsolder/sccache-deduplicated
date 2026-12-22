@@ -27,7 +27,7 @@ use sccache::{
         execution_queue::ExecutionQueue,
         native::{CompletedWorker, PreparedWorker, WorkerExecutionEvent, WorkerPreparation},
     },
-    latency_trace::{PhaseTrace, enabled},
+    latency_trace::{PhaseTrace, TraceContext, enabled},
 };
 
 use super::NativeWorker;
@@ -194,6 +194,7 @@ struct Job {
 }
 
 struct Staging {
+    trace_parent: Option<TraceContext>,
     job: Job,
     assignment: Box<NativeAssignment>,
 }
@@ -285,7 +286,11 @@ impl Shared {
     }
 
     async fn stage(&self, staging: Staging, ready: &SyncSender<Ready>) {
-        let Staging { job, assignment } = staging;
+        let Staging {
+            job,
+            assignment,
+            trace_parent,
+        } = staging;
         let mut on_progress = |remaining| self.remaining(job.id, remaining);
         let result = self
             .worker
@@ -295,6 +300,7 @@ impl Shared {
                 &assignment.spec,
                 &self.queue,
                 WorkerPreparation {
+                    trace_parent,
                     cancelled: job.cancelled.clone(),
                     input_totals: assignment.input_totals,
                     on_progress: &mut on_progress,
@@ -869,6 +875,7 @@ impl NativeDispatcher {
         if let Some(trace) = &mut trace {
             trace.phase("staging_queue");
         }
+        let trace_parent = trace.as_ref().map(PhaseTrace::context);
         entry.insert(Reservation {
             ticket: spec.ticket,
             scheduler_incarnation: spec.scheduler_incarnation,
@@ -883,6 +890,7 @@ impl NativeDispatcher {
             trace,
         });
         let task = Staging {
+            trace_parent,
             job: Job {
                 id,
                 requester,

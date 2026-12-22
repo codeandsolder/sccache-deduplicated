@@ -695,7 +695,15 @@ When trace collection is enabled, workers export:
   on the actual missing content: partially resident cold trees are resolved
   through their own validated manifests, without sending a redundant
   flattened blob declaration with every assignment. Per-tree acquisition
-  still measures exact missing content before transfer.
+  still measures exact missing content before transfer. For traced assignments this existing
+  observation shares the `worker_job` parent rather than requiring an action-key join.
+- Inside `stage_inputs`, at most four additional `worker_job` intervals identify the wait:
+  `input_tree_acquire` (all required tree acquisition, including coalesced requests),
+  `input_demand_enqueue` (foreground queue admission, not asynchronous bookkeeping),
+  `inputs_staged_ack` (scheduler acknowledgment including retries), and
+  `optional_incremental_seed` (only when requested; concurrent predecessor discovery and
+  seed import share one budget). These elapsed times are not CPU time or transferred bytes.
+  Do not add them to the enclosing staging phase. No per-tree or per-object spans are emitted.
 - `native_cas_retention`: existing periodic cache sample, including unique
   live allocation, shared allocation, effective root references, demand
   activation generation, old retained allocation, separate local-input and
