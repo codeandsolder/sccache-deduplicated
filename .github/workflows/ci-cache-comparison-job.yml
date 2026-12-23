@@ -82,7 +82,7 @@ jobs:
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           transfer-cache: false
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-nextest@0.9.154
       - name: Prepare identical native prerequisites
