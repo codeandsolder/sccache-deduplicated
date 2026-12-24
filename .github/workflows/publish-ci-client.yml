@@ -248,7 +248,7 @@ jobs:
           echo "CARGO_BUILD_BUILD_DIR=$target_dir" >> "$GITHUB_ENV"
 
       - name: Install pinned Nextest
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.154
 
