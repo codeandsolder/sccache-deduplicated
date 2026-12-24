@@ -34,6 +34,12 @@ fn inspection_command(
     import: Option<&Path>,
 ) -> Result<Command> {
     let mut cmd = command(installation)?;
+    // A caller may pre-create an empty output directory for its next native
+    // build. Cargo's .rustc_info.json would occupy it before that build can
+    // mark it. Only disable Cargo's on-disk compiler-info cache for these
+    // read-only subprocesses; do not redirect the reported target or relax
+    // native output ownership.
+    cmd.env("CARGO_CACHE_RUSTC_INFO", "0");
     match args.mode {
         Mode::Metadata => {
             cmd.args(["metadata", "--format-version", "1"]);
@@ -97,7 +103,7 @@ mod tests {
     use super::*;
     use anyhow::ensure;
     use serde_json::Value;
-    use std::{ffi::OsString, fs};
+    use std::{ffi::OsString, fs, path::PathBuf};
 
     fn package(root: &Path, name: &str, extra: &str) -> Result<()> {
         fs::create_dir_all(root.join("src"))?;
@@ -117,6 +123,62 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         Ok(out.stdout)
+    }
+
+    fn fixture_installation() -> Result<PathBuf> {
+        let located = String::from_utf8(output(Command::new("rustup").args(["which", "cargo"]))?)?;
+        Ok(Path::new(located.trim())
+            .parent()
+            .and_then(Path::parent)
+            .context("fixture Cargo root")?
+            .to_owned())
+    }
+
+    #[test]
+    fn read_only_cargo_queries_leave_caller_output_unclaimed() -> Result<()> {
+        use super::super::{OUTPUT_MARKER, OutputDirectory, Workspace};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let project = root.join("workspace");
+        let home = root.join("home");
+        fs::create_dir(&home)?;
+        package(&project, "client", "")?;
+        let workspace = Workspace::discover(&project.join("Cargo.toml"))?;
+        let installation = fixture_installation()?;
+        let query = |mode: &str, target: &Path| -> Result<Vec<u8>> {
+            let args = RustBuildArgs::parse_native(
+                ["cargo", mode, "--offline"].map(OsString::from).into(),
+            )?;
+            output(
+                inspection_command(&args, &installation, Some(&home))?
+                    .current_dir(&project)
+                    .env("CARGO_TARGET_DIR", target)
+                    .env("CARGO_BUILD_BUILD_DIR", target),
+            )
+        };
+        let empty = root.join("empty");
+        fs::create_dir(&empty)?;
+        let metadata: Value = serde_json::from_slice(&query("metadata", &empty)?)?;
+        assert_eq!(metadata["target_directory"].as_str(), empty.to_str());
+        assert_eq!(metadata["build_directory"].as_str(), empty.to_str());
+        query("tree", &empty)?;
+        assert_eq!(fs::read_dir(&empty)?.count(), 0);
+        let output = OutputDirectory::open(&empty, &workspace, true)?;
+        assert!(output.is_some() && empty.join(OUTPUT_MARKER).is_file());
+
+        let foreign = root.join("foreign");
+        fs::create_dir(&foreign)?;
+        let cache = foreign.join(".rustc_info.json");
+        let sentinel = foreign.join("caller-data");
+        fs::write(&cache, b"caller cache sentinel")?;
+        fs::write(&sentinel, b"not ours")?;
+        query("metadata", &foreign)?;
+        query("tree", &foreign)?;
+        assert!(OutputDirectory::open(&foreign, &workspace, true).is_err());
+        assert!(!foreign.join(OUTPUT_MARKER).exists());
+        assert_eq!(fs::read(&cache)?, b"caller cache sentinel");
+        assert_eq!(fs::read(&sentinel)?, b"not ours");
+        Ok(())
     }
 
     #[test]
@@ -151,13 +213,9 @@ mod tests {
             "license='MIT OR Apache-2.0'\n[workspace]\n[features]\nextra=['dep:optional']\n[dependencies]\nhub={path='../hub'}\nrelay={path='../relay'}\npm={path='../pm'}\noptional={path='../optional',optional=true}\n[dev-dependencies]\ndev-only={path='../dev-only'}\n[build-dependencies]\nbuild-only={path='../build-only'}",
         )?;
 
-        let located = String::from_utf8(output(Command::new("rustup").args(["which", "cargo"]))?)?;
-        let installation = Path::new(located.trim())
-            .parent()
-            .and_then(Path::parent)
-            .context("fixture Cargo root")?;
+        let installation = fixture_installation()?;
         let official = || -> Result<Command> {
-            let mut cmd = command(installation)?;
+            let mut cmd = command(&installation)?;
             cmd.current_dir(&project).env("CARGO_HOME", &home);
             Ok(cmd)
         };
@@ -186,7 +244,7 @@ mod tests {
                 .map(OsString::from)
                 .collect(),
         )?;
-        let mut candidate = inspection_command(&args, installation, Some(&home))?;
+        let mut candidate = inspection_command(&args, &installation, Some(&home))?;
         let actual = output(candidate.current_dir(&project))?;
         assert_eq!(actual, output(official()?.args(switches))?);
         let text = std::str::from_utf8(&actual)?;
@@ -202,7 +260,7 @@ mod tests {
         let unlocked =
             RustBuildArgs::parse_native(["cargo", "tree", "--offline"].map(OsString::from).into())?;
         fs::write(&lockfile, "version = 4\n")?;
-        let failure = inspection_command(&unlocked, installation, Some(&home))?
+        let failure = inspection_command(&unlocked, &installation, Some(&home))?
             .current_dir(&project)
             .output()?;
         assert!(!failure.status.success());
@@ -259,17 +317,13 @@ mod tests {
                 "[features]\nextras=['upstream/extra']\n[target.'cfg(unix)'.build-dependencies]\nupstream={{git='{url}'}}"
             ),
         )?;
-        let cargo = String::from_utf8(output(Command::new("rustup").args(["which", "cargo"]))?)?;
-        let installation = Path::new(cargo.trim())
-            .parent()
-            .and_then(Path::parent)
-            .context("fixture Cargo root")?;
+        let installation = fixture_installation()?;
         let platform = "x86_64-unknown-linux-gnu";
         let args = |words: &[&str]| {
             RustBuildArgs::parse_native(words.iter().map(OsString::from).collect())
         };
         let unlocked = args(&["cargo", "metadata", "--all-features"])?;
-        output(inspection_command(&unlocked, installation, Some(&cache))?.current_dir(&project))?;
+        output(inspection_command(&unlocked, &installation, Some(&cache))?.current_dir(&project))?;
         let lock = fs::read(project.join("Cargo.lock"))?;
         let selected = args(&[
             "cargo",
@@ -281,10 +335,10 @@ mod tests {
             platform,
         ])?;
         let result = output(
-            inspection_command(&selected, installation, Some(&cache))?.current_dir(&project),
+            inspection_command(&selected, &installation, Some(&cache))?.current_dir(&project),
         )?;
         let oracle = output(
-            command(installation)?
+            command(&installation)?
                 .current_dir(&project)
                 .env("CARGO_HOME", &cache)
                 .args([
