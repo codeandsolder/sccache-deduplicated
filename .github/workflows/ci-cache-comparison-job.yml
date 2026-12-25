@@ -78,7 +78,7 @@ jobs:
           esac
           rm "$archive"
       - name: Setup independent upstream compiler cache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@ab4bc80ca12788046fa4c4882d3d95502d180154 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@dafd25b8f22a009dd91cb91551ce9ce513e8bbf0 # ci-release
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           transfer-cache: false
@@ -136,7 +136,7 @@ jobs:
             -E 'test(=native_runtime_loader_bootstrap_executes_once) | test(=native_driver_wrapper_contracts)'
       - name: Finalize mandatory upstream compiler cache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@ab4bc80ca12788046fa4c4882d3d95502d180154 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@dafd25b8f22a009dd91cb91551ce9ce513e8bbf0 # ci-release
       - name: Preserve only the selected baseline state
         if: inputs.phase == 'prime'
         shell: bash
