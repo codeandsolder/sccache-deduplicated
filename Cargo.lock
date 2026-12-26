@@ -606,9 +606,9 @@ dependencies = [
 
 [[package]]
 name = "compio-runtime"
-version = "0.12.6"
+version = "0.12.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20406f0a4e69cdd0c0a58c4a7cf51bcc965a543fb5da2fe931e970354e291ded"
+checksum = "525e89337e5f732bd1436e5b3c1c175760867c67e8234ec8ea3b8aa26ff5f24c"
 dependencies = [
  "compio-buf",
  "compio-driver",
