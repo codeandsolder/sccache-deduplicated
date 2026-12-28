@@ -2134,6 +2134,23 @@ fn native_response(operation: &str, result: Result<Response>) -> Response {
                 }
             }
         }
+        Err(error)
+            if operation == "complete_input"
+                && error
+                    .downcast_ref::<wreq::Error>()
+                    .is_some_and(|error| error.is_timeout() && error.status().is_none()) =>
+        {
+            // The authenticated same-offer commit may already have published
+            // durably. Preserve the interrupted acknowledgement rather than
+            // converting it to a terminal protocol conflict. The origin may
+            // re-observe its existing offer within its action deadline.
+            warn!("Native input commit acknowledgement interrupted: {error:#}");
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                "native input commit acknowledgement interrupted",
+            )
+                .into_response()
+        }
         Err(error) if operation == "tree_upload" => {
             error!("Native cache {operation} failed: {error:#}");
             (
