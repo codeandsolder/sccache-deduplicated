@@ -172,10 +172,11 @@ impl LocalContent {
         allocation: &WorkerAllocation,
         operation: NativeRunRequest,
     ) -> Result<NativeRunResult> {
-        anyhow::ensure!(
-            self.owns_peer(allocation.peer),
-            NativeLeaseRejected::Unauthorized
-        );
+        if !self.owns_peer(allocation.peer) {
+            return Err(super::local_worker_denied(
+                "local run allocation peer mismatch",
+            ));
+        }
         let services = self
             .open
             .read()
@@ -183,7 +184,10 @@ impl LocalContent {
         let run = services
             .as_ref()
             .and_then(|services| services.run.as_ref())
-            .ok_or(NativeLeaseRejected::Expired)?;
+            .ok_or_else(|| {
+                anyhow::Error::new(NativeLeaseRejected::Expired)
+                    .context("local worker run service unavailable")
+            })?;
         let result = run(sender, allocation, operation);
         drop(services);
         result
@@ -195,10 +199,11 @@ impl LocalContent {
         allocation: &WorkerAllocation,
         after: Option<NativeJobPhase>,
     ) -> Result<JobObservation> {
-        anyhow::ensure!(
-            self.owns_peer(allocation.peer),
-            NativeLeaseRejected::Unauthorized
-        );
+        if !self.owns_peer(allocation.peer) {
+            return Err(super::local_worker_denied(
+                "local watch allocation peer mismatch",
+            ));
+        }
         let services = self
             .open
             .read()
@@ -206,7 +211,10 @@ impl LocalContent {
         let watch = services
             .as_ref()
             .and_then(|services| services.watch.as_ref())
-            .ok_or(NativeLeaseRejected::Expired)?;
+            .ok_or_else(|| {
+                anyhow::Error::new(NativeLeaseRejected::Expired)
+                    .context("local worker watch service unavailable")
+            })?;
         let observation = watch(sender, allocation, after);
         drop(services);
         observation

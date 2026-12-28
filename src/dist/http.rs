@@ -2369,13 +2369,19 @@ mod server {
         let revocations = Arc::clone(revocations);
         let worker_identity = Arc::clone(peer);
         let admit = Arc::new(move |sender| {
-            if sender != id
-                || worker_identity.current()?.renewal_due(Duration::ZERO)
-                || !revocations.permits(sender)
-            {
-                return Ok(None);
-            }
-            Ok::<_, anyhow::Error>(worker.upgrade())
+            // Keep the original short-circuit order. Non-observation callers
+            // still see an absent local service; run/watch preserve the reason
+            // on the same typed, terminal authorization rejection.
+            let admission = if sender != id {
+                Err("local worker requester identity mismatch")
+            } else if worker_identity.current()?.renewal_due(Duration::ZERO) {
+                Err("local worker credential expired")
+            } else if let Some(reason) = revocations.denial(sender) {
+                Err(reason)
+            } else {
+                worker.upgrade().ok_or("local worker service retired")
+            };
+            Ok::<_, anyhow::Error>(admission)
         });
         let ingress = Arc::clone(&admit);
         let package = Arc::clone(&admit);
@@ -2392,17 +2398,20 @@ mod server {
                 {
                     return Ok(None);
                 }
-                admit(id)?.map_or(Ok(None), |worker| worker.handle_native_blob(blob))
+                admit(id)?
+                    .ok()
+                    .map_or(Ok(None), |worker| worker.handle_native_blob(blob))
             },
             Some(Box::new(move |sender| {
-                Ok(ingress(sender)?.map(|worker| worker.tree_ingress()))
+                Ok(ingress(sender)?.ok().map(|worker| worker.tree_ingress()))
             })),
             Some(Box::new(move |sender| {
-                Ok(package(sender)?.and_then(|worker| worker.package_service()))
+                Ok(package(sender)?
+                    .ok()
+                    .and_then(|worker| worker.package_service()))
             })),
             Some(Box::new(move |sender, allocation, operation| {
-                let worker =
-                    run(sender)?.ok_or(crate::build_runtime::NativeLeaseRejected::Unauthorized)?;
+                let worker = run(sender)?.map_err(crate::dist::native::local_worker_denied)?;
                 let job = JobId(allocation.job);
                 if let Err(error) = run_authorizer.verify_token(job, &allocation.auth) {
                     if crate::dist::native::lease_revoked(&error) {
@@ -2413,8 +2422,7 @@ mod server {
                 worker.handle_run_native_job(job, operation)
             })),
             Some(Box::new(move |sender, allocation, after| {
-                let worker = watch(sender)?
-                    .ok_or(crate::build_runtime::NativeLeaseRejected::Unauthorized)?;
+                let worker = watch(sender)?.map_err(crate::dist::native::local_worker_denied)?;
                 let job = JobId(allocation.job);
                 if let Err(error) = watch_authorizer.verify_token(job, &allocation.auth) {
                     if crate::dist::native::lease_revoked(&error) {
@@ -2666,6 +2674,23 @@ mod server {
             assert_eq!(accept_quality("application/json;q=0.123", "json"), 123);
             assert_eq!(accept_quality("application/json+other", "json"), 0);
             assert_eq!(accept_quality("application/json;q=1.001", "json"), 0);
+        }
+
+        #[test]
+        #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+        fn local_revocation_denial_remains_a_terminal_authorization_error() -> Result<()> {
+            use crate::build_runtime::NativeLeaseRejected;
+            let state = cluster_http::Revocations::default();
+            let peer = ServerId::from_digest([3; 32]);
+            let reason = state.denial(peer).context("missing revocation denial")?;
+            let error = crate::dist::native::local_worker_denied(reason);
+            assert_eq!(error.to_string(), reason);
+            assert_eq!(
+                error.downcast_ref::<NativeLeaseRejected>(),
+                Some(&NativeLeaseRejected::Unauthorized)
+            );
+            assert!(!crate::dist::native::retryable_transport_error(&error));
+            Ok(())
         }
 
         #[test]
