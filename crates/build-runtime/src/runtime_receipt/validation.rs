@@ -79,14 +79,24 @@ impl LiveTopology {
             return Ok(());
         };
         let node = match observed {
-            NamespaceLookup::Present { path, object } => {
-                validate_success(&path, &object, kind, resolved.as_ref(), link.as_deref())?;
+            NamespaceLookup::Present {
+                path: canonical,
+                object,
+            } => {
+                validate_success(
+                    path,
+                    &canonical,
+                    &object,
+                    kind,
+                    resolved.as_ref(),
+                    link.as_deref(),
+                )?;
                 if matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64)
                 {
                     // An allocation whose descriptor was already closed
                     // cannot participate in any later descriptor operation.
                     if opened.is_some() {
-                        self.overlay.unnamed_file(Some(path))
+                        self.overlay.unnamed_file(Some(canonical))
                     } else {
                         object
                     }
@@ -413,6 +423,7 @@ pub fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
 }
 
 fn validate_success(
+    operand: &ObservedPath,
     path: &BuildPath,
     node: &RuntimeNode,
     kind: &LookupKind,
@@ -428,9 +439,14 @@ fn validate_success(
         return Ok(());
     }
     if let Some(resolved) = resolved {
+        let expected = node.resolved_spelling(path);
         ensure!(
-            resolved.as_bytes() == node.resolved_spelling(path),
-            "descriptor resolved to another inode spelling"
+            resolved.as_bytes() == expected,
+            "descriptor resolved to another inode spelling: operand=\"{}\", canonical=\"{}\", expected=\"{}\", actual=\"{}\", kind={kind:?}",
+            operand.as_bytes().escape_ascii(),
+            path.as_bytes().escape_ascii(),
+            expected.escape_ascii(),
+            resolved.as_bytes().escape_ascii(),
         );
     }
     match kind {
@@ -665,6 +681,118 @@ mod tests {
             link: None,
             opened: None,
         })
+    }
+
+    #[test]
+    fn descriptor_spelling_errors_retain_escaped_operand_and_both_names() -> Result<()> {
+        let mut manifest = baseline()?;
+        let alias = b"/lib/zali\xffas";
+        manifest.entries.insert(
+            TreePath::new(alias[1..].to_vec())?,
+            TreeEntry::Hardlink(TreePath::new(b"lib/selected".to_vec())?),
+        );
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let mut live = LiveReplay::new(&ns, BTreeMap::new())?;
+        let (_, selected) = live.0.present(&operand(b"/lib/selected")?, true)?;
+        let (_, linked) = live.0.present(&operand(alias)?, true)?;
+        let (_, separate) = live.0.present(&operand(b"/cc")?, true)?;
+        assert!(selected.same_inode(&linked));
+        assert!(!selected.same_inode(&separate));
+
+        for (requested, actual) in [
+            (b"/lib/./selected".as_slice(), b"/lib/selected".as_slice()),
+            (alias.as_slice(), alias.as_slice()),
+        ] {
+            live.record(&open(requested, libc::O_RDONLY, opened(actual)?)?)?;
+        }
+
+        for (requested, actual, canonical) in [
+            (
+                b"/lib/./selected".as_slice(),
+                b"/cc".as_slice(),
+                b"/lib/selected".as_slice(),
+            ),
+            (
+                b"/lib/./selected".as_slice(),
+                alias.as_slice(),
+                b"/lib/selected".as_slice(),
+            ),
+            (
+                alias.as_slice(),
+                b"/lib/selected".as_slice(),
+                alias.as_slice(),
+            ),
+        ] {
+            let error = live
+                .record(&open(requested, libc::O_RDONLY, opened(actual)?)?)
+                .err()
+                .context("unexpected descriptor spelling accepted")?
+                .to_string();
+            assert!(error.contains("descriptor resolved to another inode spelling"));
+            assert!(error.contains(&format!("operand=\"{}\"", requested.escape_ascii())));
+            assert!(error.contains(&format!("canonical=\"{}\"", canonical.escape_ascii())));
+            assert!(error.contains(&format!("expected=\"{}\"", canonical.escape_ascii())));
+            assert!(error.contains(&format!("actual=\"{}\"", actual.escape_ascii())));
+            assert!(error.contains("kind=Open"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn descriptor_spelling_errors_distinguish_procfs_name_from_referent() -> Result<()> {
+        let manifest = baseline()?;
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let mut live = LiveReplay::new(&ns, BTreeMap::new())?;
+        live.record(&open(
+            b"/lib/selected",
+            libc::O_RDONLY,
+            LookupOutcome::Success {
+                resolved: Some(operand(b"/lib/selected")?),
+                link: None,
+                opened: Some(1),
+            },
+        )?)?;
+
+        let descriptor = b"/proc/42/fd/7";
+        let target = b"/lib/selected";
+        let kernel_entries = BTreeMap::from([
+            (BuildPath::new(b"/proc/42".to_vec())?, PathKind::Directory),
+            (
+                BuildPath::new(b"/proc/42/fd".to_vec())?,
+                PathKind::Directory,
+            ),
+            (
+                BuildPath::new(descriptor.to_vec())?,
+                PathKind::DescriptorLink {
+                    target: target.to_vec(),
+                    opened: 1,
+                },
+            ),
+        ]);
+        let lookup = |resolved: &[u8]| -> Result<RuntimeObservation> {
+            Ok(RuntimeObservation::Lookup {
+                path: operand(descriptor)?,
+                kind: LookupKind::Open {
+                    flags: u64::try_from(libc::O_RDONLY)?,
+                    resolve: 0,
+                    boundary: None,
+                    absolute_operand: true,
+                },
+                outcome: opened(resolved)?,
+                kernel_entries: kernel_entries.clone(),
+            })
+        };
+        live.record(&lookup(target)?)?;
+        let error = live
+            .record(&lookup(b"/cc")?)
+            .err()
+            .context("unexpected descriptor spelling accepted")?
+            .to_string();
+        assert!(error.contains("operand=\"/proc/42/fd/7\""));
+        assert!(error.contains("canonical=\"/proc/42/fd/7\""));
+        assert!(error.contains("expected=\"/lib/selected\""));
+        assert!(error.contains("actual=\"/cc\""));
+        Ok(())
     }
 
     #[test]
