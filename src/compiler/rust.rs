@@ -11648,7 +11648,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             &compilation.cwd,
         )
         .context("missing external Clippy policy")?;
-        assert_eq!(discovered.files, [file.clone()]);
+        assert_eq!(discovered.files.as_slice(), std::slice::from_ref(&file));
         for observed in [false, true] {
             if observed {
                 compilation.env_dep_names.insert("CLIPPY_CONF_DIR".into());
