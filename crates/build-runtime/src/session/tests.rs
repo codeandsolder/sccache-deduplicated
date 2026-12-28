@@ -6737,9 +6737,7 @@ fn result_acquisitions(service: &TestService) -> usize {
 }
 
 fn negotiation_usage(service: &TestService) -> usize {
-    service
-        .negotiation_bytes
-        .load(std::sync::atomic::Ordering::Acquire)
+    service.negotiation_budget.used()
 }
 
 fn evict_idle_manifests(service: &TestService) -> Result<()> {
@@ -7260,6 +7258,76 @@ async fn manifest_negotiation_budget_is_shared_and_reclaimed() -> Result<()> {
     service.cancel_admission(third, owner)?;
     assert_eq!(negotiation_usage(&service), 0);
     drop(service);
+    Ok(())
+}
+
+// Two ordinary distinct actions negotiate the same verified tree. They must
+// each pay for private state and references, but not another copy of the tree.
+#[tokio::test]
+async fn negotiated_shared_allocation_is_charged_once_but_redecoded_copies_are_not() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut service = service(dir.path())?;
+    let owner = test_peer(3);
+    let (a, trees) = negotiation_request()?;
+    let mut b = a.clone();
+    *b.fingerprint
+        .components
+        .values_mut()
+        .next()
+        .context("missing component")? = ContentId::of(b"distinct");
+    let partial = trees.into_iter().take(1).collect::<BTreeMap<_, _>>();
+    let offer = async |service: &TestService, ticket, request: &ActionRequest| -> Result<()> {
+        ensure!(
+            matches!(
+                admit_negotiation(
+                    service,
+                    ticket,
+                    owner,
+                    request,
+                    ActionMode::Reuse,
+                    partial.clone()
+                )
+                .await?
+                .reply(),
+                NativeAdmission::MissingInputs { .. }
+            ),
+            "expected a retained partial negotiation"
+        );
+        Ok(())
+    };
+    let first = service.open_admission(owner)?;
+    offer(&service, first, &a).await?;
+    let one = negotiation_usage(&service);
+    let second = service.open_admission(owner)?;
+    offer(&service, second, &b).await?;
+    let two_shared = negotiation_usage(&service);
+    assert!(one < two_shared && two_shared < 2 * one);
+    service.cancel_admission(first, owner)?;
+    assert_eq!(negotiation_usage(&service), one);
+    service.cancel_admission(second, owner)?;
+    assert_eq!(negotiation_usage(&service), 0);
+    Arc::get_mut(&mut service.sessions)
+        .context("extra service handle")?
+        .limits
+        .max_manifest_cache_bytes = two_shared;
+    let first = service.open_admission(owner)?;
+    offer(&service, first, &a).await?;
+    // Remove the catalog's strong and weak entries; the first ticket continues
+    // pinning its allocation. The same bytes must not be deduplicated by TreeId.
+    evict_idle_manifests(&service)?;
+    let second = service.open_admission(owner)?;
+    let error = offer(&service, second, &b).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("negotiation metadata budget exceeded")
+    );
+    assert_eq!(negotiation_usage(&service), one);
+    service.cancel_admission(second, owner)?;
+    service.cancel_admission(first, owner)?;
+    let reclaimed = negotiation_usage(&service);
+    drop(service);
+    assert_eq!(reclaimed, 0);
     Ok(())
 }
 
