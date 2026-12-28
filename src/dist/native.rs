@@ -437,10 +437,14 @@ impl NativeCacheClient {
         };
         self.check_action()?;
         let credentials = self.peer.current()?;
-        ensure!(
-            matches!(self.role, ActionRole::Client) && !credentials.renewal_due(Duration::ZERO),
-            crate::build_runtime::NativeLeaseRejected::Unauthorized
-        );
+        if !matches!(self.role, ActionRole::Client) {
+            return Err(local_worker_denied(
+                "local observation requires action origin role",
+            ));
+        }
+        if credentials.renewal_due(Duration::ZERO) {
+            return Err(local_worker_denied("local origin credential expired"));
+        }
         Ok(Some((local, self.identity)))
     }
 
@@ -1871,6 +1875,11 @@ pub(super) fn stage_local_candidate(
             transfer_native_blob(source, io::sink(), destination, blob, BlobEncoding::Raw)
         }
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+pub(in crate::dist) fn local_worker_denied(reason: &'static str) -> anyhow::Error {
+    anyhow::Error::new(crate::build_runtime::NativeLeaseRejected::Unauthorized).context(reason)
 }
 
 pub(super) fn interrupted_http(error: &wreq::Error) -> bool {

@@ -761,11 +761,23 @@ impl Revocations {
         }
     }
 
+    // The local worker can preserve the precise fail-closed reason without
+    // publishing credentials, peer identities, or a second authorization log.
+    pub(super) fn denial(&self, peer: PeerId) -> Option<&'static str> {
+        let Ok(current) = self.0.read() else {
+            return Some("local worker revocation state unavailable");
+        };
+        if current.revoked.contains(&peer) {
+            Some("local worker requester explicitly revoked")
+        } else if current.active.values().any(|token| !token.is_cancelled()) {
+            None
+        } else {
+            Some("local worker has no live authenticated scheduler revocation subscription")
+        }
+    }
+
     pub(super) fn permits(&self, peer: PeerId) -> bool {
-        self.0.read().is_ok_and(|current| {
-            !current.revoked.contains(&peer)
-                && current.active.values().any(|token| !token.is_cancelled())
-        })
+        self.denial(peer).is_none()
     }
 }
 
@@ -1119,18 +1131,28 @@ mod revocation_tests {
         let b = PeerId::from_digest([2; 32]);
         let first = tokio_util::sync::CancellationToken::new();
         let second = tokio_util::sync::CancellationToken::new();
+        let disconnected =
+            Some("local worker has no live authenticated scheduler revocation subscription");
+        let revoked = Some("local worker requester explicitly revoked");
+        assert_eq!(state.denial(a), disconnected);
         state.update([1; 16], &first, Vec::new());
         state.update([2; 16], &second, vec![b]);
         first.cancel();
         assert!(state.permits(a));
         assert!(!state.permits(b));
+        assert_eq!(state.denial(a), None);
+        assert_eq!(state.denial(b), revoked);
         state.update([1; 16], &first, Vec::new());
         second.cancel();
         assert!(!state.permits(a));
+        assert_eq!(state.denial(a), disconnected);
+        assert_eq!(state.denial(b), revoked);
         let replacement = tokio_util::sync::CancellationToken::new();
         state.update([3; 16], &replacement, Vec::new());
         assert!(state.permits(a));
         assert!(!state.permits(b));
+        assert_eq!(state.denial(a), None);
+        assert_eq!(state.denial(b), revoked);
     }
 }
 
