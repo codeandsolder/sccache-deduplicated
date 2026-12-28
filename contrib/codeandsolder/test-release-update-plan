@@ -241,6 +241,17 @@ rg -q '^[[:space:]]*contrib/codeandsolder/release-promotion[[:space:]]+prepare([
 rg -q '^[[:space:]]*contrib/codeandsolder/release-promotion[[:space:]]+gates([[:space:]]|$)' "$publisher"
 rg -q '^[[:space:]]*contrib/codeandsolder/release-promotion[[:space:]]+publish[[:space:]]' "$publisher"
 rg -q '^[[:space:]]*bash[[:space:]]+contrib/codeandsolder/verify-release-native-abi\.sh([[:space:]]|$)' "$publisher"
+# Resumed publication intentionally skips the original build jobs. The final
+# gate must override transitive skip propagation, but still reject any failed
+# or cancelled ancestor and require each direct predecessor to succeed.
+gate_job=$(sed -n '/^  required-gates:$/,/^  publish:$/p' "$publisher")
+rg -Fxq '    needs: [prepare, release-platform-validation, release-tests, release-final-tests, package]' <<<"$gate_job"
+gate_if="    if: \${{ !cancelled() && !failure()"
+for job in prepare release-platform-validation release-tests release-final-tests package; do
+    gate_if+=" && needs.$job.result == 'success'"
+done
+gate_if+=' }}'
+rg -Fxq "$gate_if" <<<"$gate_job"
 cat > "$root/bin/gh" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
