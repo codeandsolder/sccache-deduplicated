@@ -6407,7 +6407,9 @@ fn planned_clippy_executes_with_external_policy() -> Result<()> {
             assert!(!diagnostic.contains("failed to read"), "{diagnostic}");
         }
     }
-    assert_eq!(service.stats()?.dist_errors, 0);
+    let stats = service.stats()?;
+    assert!(stats.dist_compiles.values().sum::<usize>() > 0);
+    assert_eq!(stats.dist_errors, 0);
     service.stop()?;
     fleet.finish()?;
     Ok(())

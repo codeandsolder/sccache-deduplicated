@@ -63,7 +63,8 @@ fn toolchain_inputs(sysroot: &Path) -> Result<ToolchainPackageBuilder> {
         }
     }
 
-    for name in ["rustc", "clippy-driver"] {
+    // Stock Clippy resolves workspace metadata with the sibling Cargo from this installation.
+    for name in ["rustc", "clippy-driver", "cargo"] {
         let path = sysroot.join("bin").join(name);
         if path.is_file() {
             builder.add_file(path)?;
@@ -113,7 +114,7 @@ fn discover_rustc() -> Result<PathBuf> {
 }
 
 fn seed_name() -> String {
-    format!("fixture-toolchain-inputs-v2-{CACHE_EPOCH}")
+    format!("fixture-toolchain-inputs-v3-{CACHE_EPOCH}")
 }
 
 /// The exact executable whose bytes were admitted to the shared input seed.
