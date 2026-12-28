@@ -6340,6 +6340,82 @@ fn run_native_plan_executable_tests(
 }
 
 #[test]
+#[ignore = "requires real FUSE, pinned Clippy, and an isolated distributed test fleet"]
+fn planned_clippy_executes_with_external_policy() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("planned-clippy-policy-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let mut service =
+        cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default(), None)?;
+    fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
+    let project = root.join("workspace");
+    let home = root.join("home");
+    let policy = root.join("external-provider");
+    fs::create_dir_all(project.join("src"))?;
+    fs::create_dir(&home)?;
+    fs::create_dir(&policy)?;
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname='policy-test'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(
+        project.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"policy-test\"\nversion = \"0.1.0\"\n",
+    )?;
+    fs::write(
+        project.join("src/lib.rs"),
+        "pub fn value() -> u8 { let sample_for_lint = 42; sample_for_lint }\n",
+    )?;
+    // Keep an actual traversal component: do not normalize an observed input in the test.
+    let entry = root.join("provider-entry");
+    fs::create_dir(&entry)?;
+    let traversed = entry.join("..").join("external-provider");
+    assert_eq!(traversed.canonicalize()?, policy);
+    for (name, spelling, success) in [
+        ("unused_name", &policy, true),
+        ("unused_name", &traversed, true),
+        ("sample_for_lint", &traversed, false),
+        ("unused_name", &traversed, true),
+    ] {
+        fs::write(
+            policy.join("clippy.toml"),
+            format!("disallowed-names = [\"{name}\"]\n"),
+        )?;
+        let output = native_fixture_command(&service, &project, &root, FixtureFrontend::Build)?
+            .env("CLIPPY_CONF_DIR", spelling)
+            .env("CARGO_HOME", &home)
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .env("CARGO_TARGET_DIR", project.join("target"))
+            .args([
+                "clippy",
+                "--locked",
+                "--offline",
+                "--lib",
+                "--",
+                "-Dclippy::disallowed_names",
+            ])
+            .output()?;
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), success, "{diagnostic}");
+        if !success {
+            assert!(
+                diagnostic.contains("disallowed") && diagnostic.contains("sample_for_lint"),
+                "{diagnostic}"
+            );
+            assert!(!diagnostic.contains("failed to read"), "{diagnostic}");
+        }
+    }
+    let stats = service.stats()?;
+    assert!(stats.dist_compiles.values().sum::<usize>() > 0);
+    assert_eq!(stats.dist_errors, 0);
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires real FUSE and an isolated distributed test fleet"]
 fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Result<()> {
     let temp = tempfile::Builder::new()

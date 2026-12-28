@@ -85,6 +85,7 @@ case "$tier" in
       discovery::guarded_launcher_preserves_terminal_invocation_and_blocks_effects
       discovery::guarded_launcher_follows_scripts_and_private_helper_pipelines
       native_driver_wrapper_contracts
+      planned_clippy_executes_with_external_policy
       discovery::normalization_only_preserves_writable_and_excluded_metadata
       discovery::successful_exec_observations_retain_aliases_and_actual_images
       dist::http::server::native::tests::native_action_transfers_inputs_executes_and_retains_worker_result

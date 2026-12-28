@@ -121,7 +121,10 @@ impl RustCompilation {
                     // Only unobserved compiler-side coordinates follow the
                     // worker layout. Literal program values and publication
                     // coordinates must reach rustc and its action key unchanged.
-                    let owned = super::planned_source::owned_path(name);
+                    // The driver reads its policy at the path enrolled in the worker tree.
+                    // A source-observed spelling remains literal, just like other inputs.
+                    let owned = super::planned_source::owned_path(name)
+                        || (name == "CLIPPY_CONF_DIR" && is_clippy_driver(&self.executable));
                     let value = if owned && !self.env_dep_names.contains(name) {
                         self.canonical_paths.as_ref().map_or_else(
                             || value.clone(),

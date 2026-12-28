@@ -11638,6 +11638,53 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
     #[test]
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn planned_clippy_driver_and_source_observe_the_enrolled_policy() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (mut compilation, policy) = cached_clippy_fixture(temp.path())?;
+        compilation.planned = true;
+        let file = policy.join("clippy.toml");
+        let discovered = crate::compiler::clippy_policy::ClippyPolicy::discover(
+            &compilation.env_vars,
+            &compilation.cwd,
+        )
+        .context("missing external Clippy policy")?;
+        assert_eq!(discovered.files.as_slice(), std::slice::from_ref(&file));
+        for observed in [false, true] {
+            if observed {
+                compilation.env_dep_names.insert("CLIPPY_CONF_DIR".into());
+                if let Some(paths) = compilation.canonical_paths.as_mut()
+                    && !paths.constrain_observed_environment(
+                        &compilation.env_vars,
+                        &compilation.env_dep_names,
+                        &compilation.cwd,
+                    )
+                {
+                    compilation.canonical_paths = None;
+                }
+            }
+            let command = compilation.generate_native_command(&mut dist::PathTransformer::new())?;
+            let value = command
+                .env_vars
+                .iter()
+                .find_map(|(name, value)| (name == "CLIPPY_CONF_DIR").then_some(Path::new(value)))
+                .context("planned driver lost policy directory")?;
+            let mapped = compilation
+                .canonical_paths
+                .as_ref()
+                .map_or_else(|| file.clone(), |paths| paths.to_canonical(&file));
+            assert_eq!(value.join("clippy.toml"), mapped);
+            let expected = if observed {
+                policy.as_path()
+            } else {
+                Path::new("/clippy-config")
+            };
+            assert_eq!(value, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn planned_rust_preserves_observed_runtime_paths_in_command_identity() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let (mut compilation, _) = cached_clippy_fixture(temp.path())?;
