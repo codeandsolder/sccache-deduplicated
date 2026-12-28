@@ -7,7 +7,10 @@ use sccache_cluster_identity::{
 use std::{
     collections::BTreeMap,
     io::{Cursor, Read as _, Seek},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use super::*;
@@ -93,6 +96,13 @@ enum TreeOfferFault {
     Lost(Ticket),
 }
 
+#[derive(Default)]
+struct InputCommitFault {
+    lose_next_ack: AtomicBool,
+    committed_before_ack: AtomicBool,
+    uploads: AtomicUsize,
+}
+
 struct TestEndpoint {
     url: url::Url,
     scheduler: ServerId,
@@ -117,6 +127,7 @@ struct TestEndpoint {
     prefetch_requests: Arc<std::sync::atomic::AtomicUsize>,
     tree_open_fault: Arc<std::sync::atomic::AtomicUsize>,
     tree_offer_fault: Arc<Mutex<TreeOfferFault>>,
+    input_commit_fault: Arc<InputCommitFault>,
 }
 fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient> {
     let peer = match token {
@@ -199,6 +210,7 @@ struct TestOwnerTransport {
     route: Arc<Mutex<Option<sccache_peer_identity::RouteSet>>>,
     scheduler: Arc<TlsCredentials>,
     pause_owner: Arc<OwnerPause>,
+    input_commit_fault: Arc<InputCommitFault>,
 }
 
 impl TestOwnerTransport {
@@ -351,9 +363,27 @@ impl crate::build_runtime::TreeIngressTransport for TestOwnerTransport {
             }
             async {
                 let transport = self.transport(worker)?;
-                let response = tree_ingress_http(&transport, codec().encode(&request)?)
-                    .await?
-                    .error_for_status()?;
+                let body = codec().encode(&request)?;
+                let lose_ack = matches!(
+                    request,
+                    crate::build_runtime::wire::TreeIngressRequest::Commit { .. }
+                ) && self
+                    .input_commit_fault
+                    .lose_next_ack
+                    .swap(false, Ordering::AcqRel);
+                let response = if lose_ack {
+                    transport
+                        .request(http::Method::POST, "/api/v1/distserver/tree_ingress")?
+                        .timeout(Duration::from_secs(5))
+                        .header("Content-Type", "application/octet-stream")
+                        .header("X-Sccache-Test-Lose-Commit-Ack", "1")
+                        .body(body)
+                        .send()
+                        .await?
+                } else {
+                    tree_ingress_http(&transport, body).await?
+                }
+                .error_for_status()?;
                 crate::dist::native::decode_response_async(response, 1024 * 1024).await
             }
             .await
@@ -470,6 +500,7 @@ struct FixtureWorkerState {
     prefetch_requests: Arc<std::sync::atomic::AtomicUsize>,
     tree_open_fault: Arc<std::sync::atomic::AtomicUsize>,
     tree_offer_fault: Arc<Mutex<TreeOfferFault>>,
+    input_commit_fault: Arc<InputCommitFault>,
 }
 
 fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
@@ -479,6 +510,8 @@ fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
     let authorizer = Arc::clone(&state.authorizer);
     let control = Arc::clone(&state.ingress);
     let upload = Arc::clone(&state.ingress);
+    let commit_fault = Arc::clone(&state.input_commit_fault);
+    let upload_fault = Arc::clone(&state.input_commit_fault);
     routes(
         Router::new()
             .route(
@@ -523,7 +556,22 @@ fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
                     MethodFilter::POST,
                     AdmissionClass::Metadata,
                     move |_: Arc<()>, request| {
-                        worker_ingress_control(request, Arc::clone(&control), 1024 * 1024)
+                        let control = Arc::clone(&control);
+                        let fault = Arc::clone(&commit_fault);
+                        let lose_ack =
+                            request.header("X-Sccache-Test-Lose-Commit-Ack") == Some("1");
+                        async move {
+                            let response =
+                                worker_ingress_control(request, control, 1024 * 1024).await;
+                            if lose_ack && response.status().is_success() {
+                                // The receiving worker really committed the tree
+                                // before its acknowledgement is delayed past
+                                // the scheduler's test transport deadline.
+                                fault.committed_before_ack.store(true, Ordering::Release);
+                                tokio::time::sleep(Duration::from_secs(6)).await;
+                            }
+                            response
+                        }
                     },
                 ),
             )
@@ -533,6 +581,7 @@ fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
                     move |_: Arc<()>, request| {
+                        upload_fault.uploads.fetch_add(1, Ordering::Relaxed);
                         worker_ingress_upload(request, Arc::clone(&upload), None)
                     },
                 ),
@@ -558,6 +607,7 @@ fn fixture_worker_state(
         },
     )?);
     let pause_owner = Arc::<OwnerPause>::default();
+    let input_commit_fault = Arc::<InputCommitFault>::default();
     let leases = Arc::new(crate::build_runtime::OwnerLeases::new(
         worker_store.clone(),
         Duration::from_secs(60),
@@ -568,6 +618,7 @@ fn fixture_worker_state(
         route: Arc::clone(&worker_route),
         scheduler: Arc::clone(credential),
         pause_owner: Arc::clone(&pause_owner),
+        input_commit_fault: Arc::clone(&input_commit_fault),
         leases: Arc::clone(&leases),
     });
     let results = crate::build_runtime::OwnerResults::new(
@@ -601,6 +652,7 @@ fn fixture_worker_state(
             prefetch_requests: Arc::default(),
             tree_open_fault: Arc::default(),
             tree_offer_fault: Arc::default(),
+            input_commit_fault,
         },
         sessions,
     ))
@@ -776,6 +828,7 @@ fn with_native_service_timeout(
             prefetch_requests: worker_state.prefetch_requests,
             tree_open_fault: worker_state.tree_open_fault,
             tree_offer_fault: worker_state.tree_offer_fault,
+            input_commit_fault: worker_state.input_commit_fault,
         };
         let outcome = operation(&endpoint, &sessions, &network, &observations);
         drop(endpoint);
@@ -4240,39 +4293,70 @@ fn replace_expired_http_offer(
     Ok(*replacement)
 }
 
+struct LazyBackfillFixture {
+    ticket: Ticket,
+    read: Ticket,
+    input: crate::build_runtime::wire::InputDemand,
+    offer: Box<crate::build_runtime::wire::RoutedTreeOffer>,
+    unused: BlobRef,
+}
+
+fn begin_lazy_backfill(
+    endpoint: &TestEndpoint,
+    client: &NativeCacheClient,
+    worker: &NativeCacheClient,
+    bytes: &[u8],
+) -> Result<LazyBackfillFixture> {
+    use crate::build_runtime::wire::{InputDemand, InputPoll};
+    let missing = BlobRef {
+        id: ContentId::of(bytes),
+        size: u64::try_from(bytes.len())?,
+    };
+    let unused = BlobRef {
+        id: ContentId::of(b"already on worker"),
+        size: 17,
+    };
+    let (ticket, id, spec) = admit_lazy_input_fixture(client, missing, unused)?;
+    assert!(matches!(
+        client.schedule(ticket, spec)?,
+        ScheduleReply::Assigned(_)
+    ));
+    let read = worker.open_tree(ticket, id)?;
+    verify_pending_prefetch(endpoint, read.ticket, missing)?;
+    let InputPoll::Demand { input, offer } = client.wait_input_for_test(ticket)? else {
+        anyhow::bail!("missing routed origin input");
+    };
+    assert_eq!(
+        input,
+        InputDemand {
+            tree: id,
+            blob: missing
+        }
+    );
+    Ok(LazyBackfillFixture {
+        ticket,
+        read: read.ticket,
+        input,
+        offer,
+        unused,
+    })
+}
+
 #[test]
 fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
-    use crate::build_runtime::wire::{InputDemand, InputPoll};
+    use crate::build_runtime::wire::InputPoll;
     with_native_service(|url, _, network, observations| {
         let client = make_client(url, "client-token")?;
         let worker = make_client(url, "worker-token")?.for_worker(JobId(42));
         let bytes = vec![0x5a; 512 * 1024 + 19];
-        let missing = BlobRef {
-            id: ContentId::of(&bytes),
-            size: u64::try_from(bytes.len())?,
-        };
-        let unused = BlobRef {
-            id: ContentId::of(b"already on worker"),
-            size: 17,
-        };
-        let (ticket, id, spec) = admit_lazy_input_fixture(&client, missing, unused)?;
-
-        assert!(matches!(
-            client.schedule(ticket, spec)?,
-            ScheduleReply::Assigned(_)
-        ));
-        let read = worker.open_tree(ticket, id)?;
-        verify_pending_prefetch(url, read.ticket, missing)?;
-        let InputPoll::Demand { input, offer } = client.wait_input_for_test(ticket)? else {
-            anyhow::bail!("missing routed origin input");
-        };
-        assert_eq!(
+        let LazyBackfillFixture {
+            ticket,
+            read,
             input,
-            InputDemand {
-                tree: id,
-                blob: missing
-            }
-        );
+            offer,
+            unused,
+        } = begin_lazy_backfill(url, &client, &worker, &bytes)?;
+        let missing = input.blob;
         let offer = replace_expired_http_offer(url, &client, ticket, input, &offer, &bytes)?;
         let before = network
             .snapshot()
@@ -4315,7 +4399,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
             "scheduler received input payload"
         );
         assert!(url.worker_store.open_available_blob(unused)?.is_none());
-        worker.close_tree_delivery(read.ticket)?;
+        worker.close_tree_delivery(read)?;
         assert!(client.inputs_staged(ticket).is_err());
         assert!(
             make_client(url, "worker-token")?
@@ -4334,6 +4418,145 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         assert_eq!(client.wait_input_for_test(ticket)?, InputPoll::Complete);
         worker.fail(ticket)?;
         client.close(ticket)?;
+        Ok(())
+    })
+}
+
+fn input_commit_status(
+    endpoint: &TestEndpoint,
+    peer: &PeerCredentials,
+    ticket: Ticket,
+    input: crate::build_runtime::wire::InputDemand,
+    remote: Ticket,
+) -> Result<StatusCode> {
+    let request = endpoint
+        .transport(peer)?
+        .request(http::Method::POST, "/api/v5/native/client/complete_input")?
+        .header("Content-Type", "application/octet-stream")
+        .body(codec().encode(&(ticket, input, remote))?);
+    Ok(crate::http_client::io_runtime()?
+        .block_on(request.send())?
+        .status())
+}
+
+fn verify_input_commit_refusals(
+    endpoint: &TestEndpoint,
+    ticket: Ticket,
+    input: crate::build_runtime::wire::InputDemand,
+    remote: Ticket,
+) -> Result<()> {
+    let wrong = crate::build_runtime::wire::InputDemand {
+        blob: BlobRef {
+            size: input.blob.size + 1,
+            ..input.blob
+        },
+        ..input
+    };
+    assert_eq!(
+        input_commit_status(endpoint, &endpoint.client, ticket, wrong, remote)?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        input_commit_status(endpoint, &endpoint.worker, ticket, input, remote)?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        input_commit_status(endpoint, &endpoint.client, ticket, input, Ticket([0; 32]))?,
+        StatusCode::GONE
+    );
+    Ok(())
+}
+
+fn replay_lost_worker_input_commit(
+    endpoint: &TestEndpoint,
+    client: &NativeCacheClient,
+    ticket: Ticket,
+    input: crate::build_runtime::wire::InputDemand,
+    offer: &crate::build_runtime::wire::RoutedTreeOffer,
+    bytes: &[u8],
+) -> Result<()> {
+    use crate::build_runtime::wire::InputPoll;
+    let fault = &endpoint.input_commit_fault;
+    let before = fault.uploads.load(Ordering::Acquire);
+    client.upload_origin_input(offer, input.blob, Cursor::new(bytes))?;
+    fault.lose_next_ack.store(true, Ordering::Release);
+    let error = client
+        .complete_input(ticket, input, offer.ticket)
+        .err()
+        .context("lost worker acknowledgement unexpectedly succeeded")?;
+    assert_eq!(
+        error
+            .downcast_ref::<wreq::Error>()
+            .and_then(wreq::Error::status),
+        Some(StatusCode::GATEWAY_TIMEOUT)
+    );
+    assert!(crate::dist::native::retryable_transport_error(&error));
+    assert!(fault.committed_before_ack.load(Ordering::Acquire));
+
+    // Reobserve the exact offer, as the real input recovery path does.
+    // The worker has the bytes already; only the acknowledgement replays.
+    let InputPoll::Demand {
+        input: replay,
+        offer: observed,
+    } = client.wait_input_for_test(ticket)?
+    else {
+        anyhow::bail!("missing committed input observation");
+    };
+    assert_eq!(replay, input);
+    assert_eq!(observed.ticket, offer.ticket);
+    assert!(observed.missing.is_empty());
+    client.complete_input(ticket, replay, observed.ticket)?;
+    assert_eq!(fault.uploads.load(Ordering::Acquire), before + 1);
+    assert_eq!(
+        endpoint
+            .allocation_inputs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("allocation inputs lock poisoned"))?
+            .len(),
+        1
+    );
+    let mut actual = Vec::new();
+    endpoint
+        .worker_store
+        .open_available_blob(input.blob)?
+        .context("missing durable worker input")?
+        .read_to_end(&mut actual)?;
+    assert_eq!(actual, bytes);
+    Ok(())
+}
+
+#[test]
+fn lost_worker_commit_ack_reuses_verified_input_over_http() -> Result<()> {
+    use crate::build_runtime::wire::InputPoll;
+    with_native_service(|endpoint, _, _, observations| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let bytes = vec![0x5b; 512 * 1024 + 19];
+        let LazyBackfillFixture {
+            ticket,
+            read,
+            input,
+            offer,
+            ..
+        } = begin_lazy_backfill(endpoint, &client, &worker, &bytes)?;
+        verify_input_commit_refusals(endpoint, ticket, input, offer.ticket)?;
+        replay_lost_worker_input_commit(endpoint, &client, ticket, input, &offer, &bytes)?;
+        worker.close_tree_delivery(read)?;
+        worker.inputs_staged(ticket)?;
+        assert_eq!(client.wait_input_for_test(ticket)?, InputPoll::Complete);
+        let owner = endpoint.worker.current()?.id()?;
+        assert_eq!(
+            *observations
+                .lock()
+                .map_err(|_| anyhow::anyhow!("observations lock poisoned"))?,
+            vec![(owner, JobId(42), Observation::Staged)]
+        );
+        worker.fail(ticket)?;
+        client.close(ticket)?;
+        assert_eq!(
+            input_commit_status(endpoint, &endpoint.client, ticket, input, offer.ticket)?,
+            StatusCode::GONE
+        );
         Ok(())
     })
 }
