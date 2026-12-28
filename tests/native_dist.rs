@@ -315,6 +315,10 @@ fn explicit_forwarded_routes_are_advertised_over_authenticated_control() -> Resu
 struct Fleet {
     worker: Option<Process>,
     scheduler: Process,
+    // Mirror the socket-activation launcher: keep ephemeral ports reserved across
+    // real child exits, so another parallel fixture cannot claim them.
+    worker_listener: TcpListener,
+    scheduler_listeners: [TcpListener; 2],
     worker_directory: PathBuf,
     scheduler_directory: PathBuf,
     worker_address: SocketAddr,
@@ -327,6 +331,17 @@ struct Fleet {
     transport: sccache_cluster_identity::ClusterHttpClient,
     execution_timeout_secs: u64,
     storage: Option<seed::FixtureStorage>,
+}
+
+fn require_reserved_restart_listener(listener: &TcpListener) -> Result<()> {
+    let address = listener.local_addr()?;
+    match TcpListener::bind(address) {
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("checking restart reservation for {address}"))
+        }
+        Ok(_) => anyhow::bail!("restart listener lost reservation: {address}"),
+    }
 }
 
 impl Fleet {
@@ -431,23 +446,29 @@ impl Fleet {
             scheduler_address,
             fixture_native_cache_config(cache_address, &scheduler_directory),
         );
+        let scheduler_listeners = [scheduler_listener, cache_listener];
         let (mut scheduler_process, peer, transport) = start_fixture_scheduler(
             root,
             &scheduler_config,
             &cluster,
             &scheduler_url,
-            [scheduler_listener, cache_listener],
+            [
+                scheduler_listeners[0].try_clone()?,
+                scheduler_listeners[1].try_clone()?,
+            ],
         )?;
         let worker_process = start_fixture_worker(
             root,
             &worker_config,
-            worker_listener,
+            worker_listener.try_clone()?,
             &mut scheduler_process,
             &transport,
         )?;
         Ok(Self {
             worker: Some(worker_process),
             scheduler: scheduler_process,
+            worker_listener,
+            scheduler_listeners,
             worker_directory,
             scheduler_directory,
             worker_address,
@@ -469,12 +490,12 @@ impl Fleet {
         old_worker.child.wait()?;
         drop(old_worker);
         let config: server::Config = serde_json::from_slice(&fs::read(root.join("server.json"))?)?;
-        let listener = TcpListener::bind(self.worker_address)?;
+        require_reserved_restart_listener(&self.worker_listener)?;
         self.worker = Some(Process::start(
             root,
             "server",
             &config,
-            &[listener],
+            std::slice::from_ref(&self.worker_listener),
             config.traces.is_some(),
         )?);
         Ok(())
@@ -485,13 +506,14 @@ impl Fleet {
         self.scheduler.child.wait()?;
         let config: scheduler::Config =
             serde_json::from_slice(&fs::read(root.join("scheduler.json"))?)?;
-        let scheduler_listener = TcpListener::bind(config.public_addr)?;
-        let cache_listener = TcpListener::bind(config.native_cache.public_addr)?;
+        for listener in &self.scheduler_listeners {
+            require_reserved_restart_listener(listener)?;
+        }
         self.scheduler = Process::start(
             root,
             "scheduler",
             &config,
-            &[scheduler_listener, cache_listener],
+            &self.scheduler_listeners,
             config.traces.is_some(),
         )?;
         wait_for(|| {
