@@ -139,7 +139,7 @@ fn dependency_metadata(
                 git_reference: dep.git_reference.clone(),
                 req: dep.requirement.clone(),
                 kind: (dep.kind != DependencyKind::Normal).then_some(dep.kind),
-                rename: (dep.alias != dep.name).then(|| dep.alias.clone()),
+                rename: dep.renamed.then(|| dep.alias.clone()),
                 optional: dep.optional,
                 uses_default_features: dep.default_features,
                 features: dep.features.clone(),

@@ -160,7 +160,13 @@ fn resolution_fingerprint(manifest: &Manifest, root: &Path) -> Result<[u8; 32]> 
     let targets: Vec<_> = manifest
         .targets
         .iter()
-        .map(|target| (target.kind, &target.crate_types))
+        .map(|target| {
+            (
+                target.kind,
+                (target.kind == crate::TargetKind::Library).then_some(&target.name),
+                &target.crate_types,
+            )
+        })
         .collect();
     let semantics = (
         &dependencies,

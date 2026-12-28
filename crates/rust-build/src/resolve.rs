@@ -24,6 +24,7 @@ pub enum BuildDomain {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Edge {
+    /// Effective Rust extern identifier, distinct from the feature/declaration alias.
     pub alias: String,
     pub unit: usize,
     pub kind: DependencyKind,
@@ -190,7 +191,7 @@ struct UnitProgress {
     forwards: BTreeMap<String, BTreeSet<String>>,
     // Retain the earliest declaration index for deterministic edge ordering,
     // even when different platform declarations share an alias.
-    edges: BTreeMap<(DependencyKind, String), (usize, usize)>,
+    edges: BTreeMap<(DependencyKind, String), (usize, Edge)>,
 }
 
 impl UnitProgress {
@@ -200,15 +201,23 @@ impl UnitProgress {
         alias: &str,
         declaration: usize,
         child: usize,
+        extern_name: String,
     ) -> Result<()> {
         match self.edges.entry((kind, alias.to_owned())) {
             std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert((declaration, child));
+                slot.insert((
+                    declaration,
+                    Edge {
+                        alias: extern_name,
+                        unit: child,
+                        kind,
+                    },
+                ));
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
                 let (index, previous) = slot.get_mut();
                 ensure!(
-                    *previous == child,
+                    previous.unit == child && previous.alias == extern_name,
                     "conflicting active dependency alias {alias}"
                 );
                 *index = (*index).min(declaration);
@@ -218,11 +227,7 @@ impl UnitProgress {
     }
 
     fn finish(self) -> Vec<Edge> {
-        let mut edges = self
-            .edges
-            .into_iter()
-            .map(|((kind, alias), (index, unit))| (index, Edge { alias, unit, kind }))
-            .collect::<Vec<_>>();
+        let mut edges = self.edges.into_values().collect::<Vec<_>>();
         edges.sort_unstable_by_key(|(index, _)| *index);
         edges.into_iter().map(|(_, edge)| edge).collect()
     }
@@ -364,8 +369,25 @@ impl<'a, 'b> Resolver<'a, 'b> {
         if let Some(forwards) = self.progress[index].forwards.get(&dependency.alias) {
             requested.extend(forwards.iter().cloned());
         }
+        let library = child_manifest
+            .targets
+            .iter()
+            .find(|target| target.kind == TargetKind::Library)
+            .with_context(|| format!("dependency {} has no library target", dependency.alias))?;
+        let extern_name = if dependency.renamed {
+            &dependency.alias
+        } else {
+            &library.name
+        };
+        let extern_name = extern_name.replace('-', "_");
         let child = self.unit(package, domain, requested, false);
-        self.progress[index].connect(dependency.kind, &dependency.alias, declaration, child)
+        self.progress[index].connect(
+            dependency.kind,
+            &dependency.alias,
+            declaration,
+            child,
+            extern_name,
+        )
     }
 
     fn expand(&mut self, index: usize, sender: &mpsc::Sender<Acquisition>) -> Result<()> {
@@ -976,12 +998,17 @@ mod tests {
     #[test]
     fn repeated_aliases_preserve_first_declaration_and_detect_conflicts() -> Result<()> {
         let mut progress = UnitProgress::default();
-        progress.connect(DependencyKind::Normal, "shared", 8, 2)?;
-        progress.connect(DependencyKind::Normal, "other", 3, 5)?;
-        progress.connect(DependencyKind::Normal, "shared", 1, 2)?;
+        progress.connect(DependencyKind::Normal, "shared", 8, 2, "shared".into())?;
+        progress.connect(DependencyKind::Normal, "other", 3, 5, "other".into())?;
+        progress.connect(DependencyKind::Normal, "shared", 1, 2, "shared".into())?;
         assert!(
             progress
-                .connect(DependencyKind::Normal, "shared", 4, 3)
+                .connect(DependencyKind::Normal, "shared", 4, 3, "shared".into())
+                .is_err()
+        );
+        assert!(
+            progress
+                .connect(DependencyKind::Normal, "shared", 4, 2, "wrong_name".into())
                 .is_err()
         );
         assert_eq!(

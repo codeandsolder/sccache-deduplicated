@@ -14,6 +14,104 @@ fn package(root: &Path, name: &str, extra: &str) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn resolved_extern_names_are_part_of_the_handoff_fingerprint() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    package(
+        &root,
+        "fixture",
+        "[dependencies]\nInflector='0.11'\n[lib]\nname='fixture_api'\n",
+    )?;
+    let original = Manifest::load(&root, None)?;
+    let before = resolution_fingerprint(&original, &root)?;
+    let mut renamed = original.clone();
+    renamed.dependencies[0].renamed = true;
+    assert_ne!(before, resolution_fingerprint(&renamed, &root)?);
+    let mut renamed_library = original.clone();
+    renamed_library
+        .targets
+        .iter_mut()
+        .find(|target| target.kind == crate::TargetKind::Library)
+        .context("missing library target")?
+        .name = "different_api".into();
+    assert_ne!(before, resolution_fingerprint(&renamed_library, &root)?);
+
+    // Non-resolution metadata must not change this fingerprint.
+    let mut debug_metadata = original;
+    debug_metadata.metadata = Some(toml::Value::String("unrelated debug note".into()));
+    assert_eq!(before, resolution_fingerprint(&debug_metadata, &root)?);
+    Ok(())
+}
+
+#[test]
+fn resolved_extern_names_replan_previous_semantic_handoffs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    package(&root, "fixture", "[lib]\nname='fixture_api'\n")?;
+    let snapshot = WorkspaceSnapshot::discover(None, &root, None, BTreeMap::new())?;
+    let lock = Lockfile {
+        version: Some(4),
+        packages: vec![LockedPackage {
+            name: "fixture".into(),
+            version: Version::new(1, 0, 0),
+            source: None,
+            checksum: None,
+            dependencies: Vec::new(),
+        }],
+    };
+    let platform = Platform::parse("host".into(), "unix")?;
+    let options = ResolveOptions {
+        selected: vec![root.clone()],
+        features: BTreeSet::new(),
+        default_features: true,
+        all_features: false,
+        dev_dependencies: false,
+        host: platform.clone(),
+        target: platform,
+        source_jobs: NonZeroUsize::MIN,
+    };
+    let mut sources = Sources::new(&snapshot.workspace, lock, None, root.join("sources"));
+    let graph = Graph::resolve(&sources, options.clone())?;
+    let mut inputs = snapshot.inputs;
+    inputs.merge(sources.local_inputs()?)?;
+    let mut previous =
+        ResolutionSnapshot::capture(&graph, &sources, &options, "compiler-v1", inputs)?;
+    // With no dependencies, the old serialized tuple differs only in the
+    // missing library name. Reconstruct the prior digest on otherwise
+    // identical, normally materialized inputs.
+    let [manifest] = graph.packages.as_slice() else {
+        anyhow::bail!("expected one package");
+    };
+    let old_targets: Vec<_> = manifest
+        .targets
+        .iter()
+        .map(|target| (target.kind, &target.crate_types))
+        .collect();
+    let canonical = Vec::<Option<PortablePath>>::new();
+    previous.packages[0].resolution = codec().digest(
+        b"sccache-resolution-semantics-v1\0",
+        &(
+            &manifest.dependencies,
+            &canonical,
+            &manifest.features,
+            &manifest.package.links,
+            old_targets,
+        ),
+    )?;
+    assert_ne!(
+        previous.packages[0].resolution,
+        resolution_fingerprint(manifest, &root)?
+    );
+    let current = WorkspaceSnapshot::discover(None, &root, None, BTreeMap::new())?;
+    assert!(
+        previous
+            .restore(&mut sources, &options, "compiler-v1", &current.inputs)?
+            .is_none()
+    );
+    Ok(())
+}
+
 struct Fixture {
     _temp: tempfile::TempDir,
     root: PathBuf,
