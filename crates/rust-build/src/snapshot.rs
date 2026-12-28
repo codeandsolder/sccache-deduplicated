@@ -1,8 +1,58 @@
 //! One native workspace and configuration snapshot shared by build planning
 //! and metadata queries. Invocation values are explicit, not daemon globals.
 use crate::{Settings, Workspace, WorkspaceInputs, workspace_io::Reader};
-use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, ffi::OsString, path::Path};
+use anyhow::{Result, ensure};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
+
+fn selected_manifest(reader: &mut Reader, manifest: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
+    ensure!(
+        cwd.is_absolute(),
+        "workspace discovery requires an absolute working directory"
+    );
+    if let Some(path) = manifest {
+        return Ok(cwd.join(path));
+    }
+    for directory in cwd.ancestors() {
+        let candidate = directory.join("Cargo.toml");
+        if reader.is_file(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!("no Rust manifest found")
+}
+
+/// Locate the selected manifest (or its workspace's root manifest) without
+/// resolving registry dependencies, loading compiler configuration or running
+/// any build operations.
+///
+/// # Errors
+/// Missing manifest, invalid workspace membership or changed filesystem inputs.
+pub fn locate_project(manifest: Option<&Path>, cwd: &Path, workspace: bool) -> Result<PathBuf> {
+    let mut reader = Reader::default();
+    let manifest = sccache_build::lexical_path(&selected_manifest(&mut reader, manifest, cwd)?);
+    ensure!(
+        manifest.file_name() == Some(std::ffi::OsStr::new("Cargo.toml"))
+            && reader.is_file(&manifest)?,
+        "manifest path must name an existing Cargo.toml file: {}",
+        manifest.display()
+    );
+    let root = if workspace {
+        Workspace::discover_with(&mut reader, &manifest)?
+            .root
+            .join("Cargo.toml")
+    } else {
+        manifest
+    };
+    ensure!(
+        reader.inputs.validate()?,
+        "workspace inputs changed during discovery"
+    );
+    Ok(root)
+}
 
 #[derive(Debug)]
 pub struct WorkspaceSnapshot {
@@ -22,23 +72,7 @@ impl WorkspaceSnapshot {
         environment: BTreeMap<OsString, OsString>,
     ) -> Result<Self> {
         let mut reader = Reader::default();
-        ensure!(
-            cwd.is_absolute(),
-            "workspace discovery requires an absolute working directory"
-        );
-        let manifest = if let Some(path) = manifest {
-            cwd.join(path)
-        } else {
-            let mut selected = None;
-            for directory in cwd.ancestors() {
-                let candidate = directory.join("Cargo.toml");
-                if reader.is_file(&candidate)? {
-                    selected = Some(candidate);
-                    break;
-                }
-            }
-            selected.context("no Rust manifest found")?
-        };
+        let manifest = selected_manifest(&mut reader, manifest, cwd)?;
         let workspace = Workspace::discover_with(&mut reader, &manifest)?;
         let import = import_root.map(|path| cwd.join(path));
         let settings = Settings::load_with(&mut reader, cwd, import.as_deref(), environment)?;
@@ -84,6 +118,53 @@ mod tests {
         fn snapshot(&self) -> Result<WorkspaceSnapshot> {
             WorkspaceSnapshot::discover(None, &self.root, None, BTreeMap::new())
         }
+    }
+
+    #[test]
+    fn locate_project_distinguishes_selected_and_workspace_manifests() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = &fixture.root;
+        let member = root.join("members/one");
+        let nested = member.join("src/bin");
+        let root_manifest = root.join("Cargo.toml");
+        let member_manifest = member.join("Cargo.toml");
+        assert_eq!(locate_project(None, root, false)?, root_manifest);
+        assert_eq!(locate_project(None, root, true)?, root_manifest);
+        assert_eq!(locate_project(None, &nested, false)?, member_manifest);
+        assert_eq!(locate_project(None, &nested, true)?, root_manifest);
+        let explicit = Some(Path::new("members/one/../one/Cargo.toml"));
+        assert_eq!(locate_project(explicit, root, false)?, member_manifest);
+        assert_eq!(locate_project(explicit, root, true)?, root_manifest);
+        let package = fs::read_to_string(&member_manifest)?;
+        fs::write(&member_manifest, format!("{package}workspace='../..'\n"))?;
+        assert_eq!(locate_project(None, &member, true)?, root_manifest);
+
+        assert!(!root.join("Cargo.lock").exists());
+        assert!(!root.join("target").exists());
+        assert!(locate_project(Some(Path::new("members/one")), root, false).is_err());
+        assert!(locate_project(Some(Path::new("missing/Cargo.toml")), root, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn locate_project_only_loads_workspace_for_workspace_queries() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let orphan = fixture.root.join("orphan");
+        fs::create_dir_all(orphan.join("src"))?;
+        let manifest = orphan.join("Cargo.toml");
+        fs::write(&manifest, "[not a valid manifest")?;
+        assert_eq!(locate_project(None, &orphan, false)?, manifest);
+        assert!(locate_project(None, &orphan, true).is_err());
+        fs::write(
+            &manifest,
+            "[package]\nname='orphan'\nversion='1.0.0'\nedition='2024'\n",
+        )?;
+        fs::write(orphan.join("src/lib.rs"), "")?;
+        assert!(locate_project(None, &orphan, true).is_err());
+        assert_eq!(locate_project(None, &orphan, false)?, manifest);
+        assert!(!fixture.root.join("Cargo.lock").exists());
+        assert!(!orphan.join("Cargo.lock").exists());
+        Ok(())
     }
 
     #[test]
