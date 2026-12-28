@@ -38,7 +38,7 @@ fn resolved_extern_names_are_part_of_the_handoff_fingerprint() -> Result<()> {
     assert_ne!(before, resolution_fingerprint(&renamed_library, &root)?);
 
     // Non-resolution metadata must not change this fingerprint.
-    let mut debug_metadata = original.clone();
+    let mut debug_metadata = original;
     debug_metadata.metadata = Some(toml::Value::String("unrelated debug note".into()));
     assert_eq!(before, resolution_fingerprint(&debug_metadata, &root)?);
     Ok(())
