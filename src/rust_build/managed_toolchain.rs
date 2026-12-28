@@ -234,7 +234,9 @@ pub(super) fn select(
     settings: &Settings,
     offline: bool,
 ) -> Result<Option<Installation>> {
-    if args.mode == Mode::Clean || (args.mode == Mode::Metadata && args.no_deps) {
+    if matches!(args.mode, Mode::Clean | Mode::LocateProject)
+        || (args.mode == Mode::Metadata && args.no_deps)
+    {
         return Ok(None);
     }
     let pinned = args

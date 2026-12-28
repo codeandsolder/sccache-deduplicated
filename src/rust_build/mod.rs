@@ -45,6 +45,8 @@ pub enum Mode {
     Run,
     Doc,
     Metadata,
+    /// Locate the selected manifest or its workspace root without building.
+    LocateProject,
     /// Display the selected Cargo release's dependency tree without updating Cargo.lock.
     Tree,
     Config,
@@ -151,7 +153,7 @@ pub struct RustBuildArgs {
     benches: bool,
     #[arg(long)]
     pub no_run: bool,
-    #[arg(long, value_parser = ["json-render-diagnostics"])]
+    #[arg(long, value_parser = ["json-render-diagnostics", "json", "plain"], ignore_case = true)]
     message_format: Option<String>,
     #[arg(long)]
     target: Option<OsString>,
@@ -213,13 +215,52 @@ impl RustBuildArgs {
     }
 
     fn parse_native(mut args: Vec<OsString>) -> Result<Self, clap::Error> {
-        use clap::CommandFactory as _;
+        use clap::{CommandFactory as _, FromArgMatches as _, parser::ValueSource};
         let config_query = cargo_commands::expand_invocation(&mut args)
             .and_then(|()| cargo_commands::config_get(&mut args))
             .map_err(|error| {
                 Self::command().error(clap::error::ErrorKind::InvalidValue, format!("{error:#}"))
             })?;
-        let parsed = Self::try_parse_from(normalize_toolchain_prefix(args))?;
+        let matches = Self::command().try_get_matches_from(normalize_toolchain_prefix(args))?;
+        let parsed = Self::from_arg_matches(&matches)?;
+        if parsed.mode == Mode::LocateProject
+            && let Some(id) = matches.ids().find(|id| {
+                matches.value_source(id.as_str()) == Some(ValueSource::CommandLine)
+                    && !matches!(
+                        id.as_str(),
+                        "mode"
+                            | "toolchain"
+                            | "toolchain_root"
+                            | "managed_installation"
+                            | "manifest_path"
+                            | "workspace"
+                            | "message_format"
+                            | "verbose"
+                            | "color"
+                            | "offline"
+                            | "locked"
+                            | "frozen"
+                    )
+            })
+        {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("locate-project does not support {id}"),
+            ));
+        }
+        if let Some(format) = &parsed.message_format {
+            let valid = if parsed.mode == Mode::LocateProject {
+                format.eq_ignore_ascii_case("json") || format.eq_ignore_ascii_case("plain")
+            } else {
+                format == "json-render-diagnostics"
+            };
+            if !valid {
+                return Err(Self::command().error(
+                    clap::error::ErrorKind::InvalidValue,
+                    format!("unsupported message format {format}"),
+                ));
+            }
+        }
         if parsed.mode == Mode::Config && !config_query {
             return Err(Self::command().error(
                 clap::error::ErrorKind::InvalidValue,
@@ -614,6 +655,17 @@ fn frontend_environment(
 }
 
 fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
+    if args.mode == Mode::LocateProject {
+        // A manifest query has no native package requirements or build plan.
+        if purpose == Purpose::RuntimePackages {
+            return Ok(0);
+        }
+        return metadata::write_project_location(
+            &args,
+            &std::env::current_dir()?,
+            io::stdout().lock(),
+        );
+    }
     args.normalize_fix()?;
     if args.message_format.is_some() {
         nextest::validate_build(&args)?;
