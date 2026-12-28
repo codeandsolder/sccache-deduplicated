@@ -12,7 +12,7 @@ mod manifest;
 mod snapshot;
 mod toml_fields;
 mod workspace_io;
-pub use snapshot::WorkspaceSnapshot;
+pub use snapshot::{WorkspaceSnapshot, locate_project};
 pub use workspace_io::WorkspaceInputs;
 mod metadata;
 mod platform;

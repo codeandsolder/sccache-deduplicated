@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use sccache_rust_build::{Manifest, Workspace, WorkspaceMetadata, settings};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -13,6 +13,29 @@ use std::{
 pub(super) fn write(value: &WorkspaceMetadata) -> Result<i32> {
     serde_json::to_writer(io::stdout().lock(), value)?;
     println!();
+    Ok(0)
+}
+
+pub(super) fn write_project_location(
+    args: &RustBuildArgs,
+    cwd: &Path,
+    mut output: impl Write,
+) -> Result<i32> {
+    let path =
+        sccache_rust_build::locate_project(args.manifest_path.as_deref(), cwd, args.workspace)?;
+    let root = path
+        .to_str()
+        .context("project manifest path is not representable in Unicode")?;
+    if args
+        .message_format
+        .as_deref()
+        .is_some_and(|format| format.eq_ignore_ascii_case("plain"))
+    {
+        writeln!(output, "{root}")?;
+    } else {
+        serde_json::to_writer(&mut output, &serde_json::json!({"root": root}))?;
+        writeln!(output)?;
+    }
     Ok(0)
 }
 
@@ -114,6 +137,73 @@ mod tests {
         Ok(RustBuildArgs::parse_native(
             words.iter().map(OsString::from).collect(),
         )?)
+    }
+
+    #[test]
+    fn locate_project_uses_native_manifest_query_and_cargo_output_formats() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let member = root.join("member");
+        fs::create_dir_all(member.join("src"))?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=['member']\nresolver='3'\n",
+        )?;
+        fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname='member'\nversion='1.0.0'\nedition='2024'\n",
+        )?;
+        fs::write(member.join("src/lib.rs"), "")?;
+
+        let run = |words: &[&str], cwd: &Path| -> Result<Vec<u8>> {
+            let args = parse(words)?;
+            let mut output = Vec::new();
+            assert_eq!(write_project_location(&args, cwd, &mut output)?, 0);
+            Ok(output)
+        };
+        let args = [
+            "cargo",
+            "+nightly-2026-12-24",
+            "locate-project",
+            "--workspace",
+            "--message-format",
+            "plain",
+        ];
+        assert_eq!(
+            parse(&args)?.toolchain.as_deref(),
+            Some("nightly-2026-12-24")
+        );
+        assert_eq!(
+            run(&args, &member.join("src"))?,
+            format!("{}\n", root.join("Cargo.toml").display()).as_bytes()
+        );
+        let explicit = [
+            "cargo",
+            "locate-project",
+            "--manifest-path=member/Cargo.toml",
+            "--message-format=JSON",
+        ];
+        let json: serde_json::Value = serde_json::from_slice(&run(&explicit, &root)?)?;
+        assert_eq!(json, serde_json::json!({"root": member.join("Cargo.toml")}));
+        let json: serde_json::Value =
+            serde_json::from_slice(&run(&["cargo", "locate-project"], &member)?)?;
+        assert_eq!(json, serde_json::json!({"root": member.join("Cargo.toml")}));
+        assert!(!root.join("Cargo.lock").exists());
+        assert!(!root.join("target").exists());
+        for command in [
+            &["cargo", "locate-project", "--message-format=cryptic"][..],
+            &[
+                "cargo",
+                "locate-project",
+                "--message-format=json-render-diagnostics",
+            ],
+            &["cargo", "locate-project", "--features=bad"],
+            &["cargo", "locate-project", "--", "build"],
+            &["cargo", "build", "--message-format=plain"],
+        ] {
+            assert!(parse(command).is_err(), "{command:?}");
+        }
+        Ok(())
     }
 
     #[test]
