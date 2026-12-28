@@ -105,6 +105,7 @@ impl NegotiationCharge {
             self.pins.push(Arc::clone(input));
         }
         state.used = used + private + new_bytes;
+        drop(state);
         self.private += private;
         Ok(())
     }
@@ -136,7 +137,8 @@ impl Drop for NegotiationCharge {
                 debug_assert!(false, "live negotiation allocation is not registered");
             }
         }
-        // pins are released only after the lock is dropped.
+        drop(state);
+        // Pins are released only after the lock is dropped.
     }
 }
 

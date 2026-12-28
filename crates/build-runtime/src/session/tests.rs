@@ -7325,7 +7325,9 @@ async fn negotiated_shared_allocation_is_charged_once_but_redecoded_copies_are_n
     assert_eq!(negotiation_usage(&service), one);
     service.cancel_admission(second, owner)?;
     service.cancel_admission(first, owner)?;
-    assert_eq!(negotiation_usage(&service), 0);
+    let reclaimed = negotiation_usage(&service);
+    drop(service);
+    assert_eq!(reclaimed, 0);
     Ok(())
 }
 
