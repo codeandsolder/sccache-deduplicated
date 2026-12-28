@@ -26,6 +26,9 @@ pub enum DependencyKind {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Dependency {
     pub alias: String,
+    /// Whether the dependency declaration explicitly sets `package`.
+    /// Even a same-name explicit rename overrides the library target name.
+    pub renamed: bool,
     pub name: String,
     pub requirement: VersionReq,
     #[serde(serialize_with = "crate::workspace_io::serialize_optional_path")]
@@ -466,7 +469,9 @@ pub fn dependency(
         !spec.contains_key("artifact"),
         "artifact dependency {alias} requires explicit target planning"
     );
-    let name = text(&spec, "package")?.unwrap_or(alias).to_owned();
+    let package = text(&spec, "package")?;
+    let renamed = package.is_some();
+    let name = package.unwrap_or(alias).to_owned();
     let mut git_reference = None;
     for key in ["rev", "tag", "branch"] {
         if let Some(value) = text(&spec, key)? {
@@ -493,6 +498,7 @@ pub fn dependency(
     );
     Ok(Dependency {
         alias: alias.to_owned(),
+        renamed,
         name,
         requirement: VersionReq::parse(text(&spec, "version")?.unwrap_or("*"))?,
         path,

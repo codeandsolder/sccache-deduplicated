@@ -151,6 +151,7 @@ impl IndexRecord {
                 };
                 Ok(Dependency {
                     alias: d.name.clone(),
+                    renamed: d.package.is_some(),
                     name: d.package.unwrap_or(d.name),
                     requirement: d.req,
                     path: None,

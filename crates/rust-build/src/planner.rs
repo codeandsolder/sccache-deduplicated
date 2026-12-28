@@ -2478,6 +2478,203 @@ mod tests {
     use crate::{Lockfile, ResolveOptions, Sources};
     use std::fs;
 
+    fn extern_name_fixture(root: &Path) -> Result<()> {
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[package]
+name = "extern-fixture"
+version = "1.0.0"
+edition = "2024"
+[workspace]
+resolver = "3"
+[workspace.dependencies]
+Inflector = {path="inflector"}
+[dependencies]
+Inflector = {workspace=true, optional=true}
+wire-thing = {path="wire"}
+ordinary = {path="normal"}
+renamed-alias = {package="a-package", path="alias"}
+ExplicitCase = {package="ExplicitCase", path="explicit"}
+MixedCase = {path="custom"}
+[features]
+default = ["dep:Inflector", "Inflector/feature-a"]
+"#,
+        )?;
+        for (dir, package, library, version, extra) in [
+            (
+                "inflector",
+                "Inflector",
+                "[lib]\nname='inflector'\n",
+                "0.11.4",
+                "[features]\nfeature-a=[]\n",
+            ),
+            ("wire", "wire-thing", "", "1.0.0", ""),
+            ("normal", "ordinary", "", "1.0.0", ""),
+            (
+                "alias",
+                "a-package",
+                "[lib]\nname='OriginalCase'\n",
+                "1.0.0",
+                "",
+            ),
+            (
+                "explicit",
+                "ExplicitCase",
+                "[lib]\nname='different_name'\n",
+                "1.0.0",
+                "",
+            ),
+            (
+                "custom",
+                "MixedCase",
+                "[lib]\nname='CustomCase'\n",
+                "1.0.0",
+                "",
+            ),
+        ] {
+            let path = root.join(dir);
+            fs::create_dir_all(path.join("src"))?;
+            fs::write(path.join("src/lib.rs"), "")?;
+            fs::write(
+                path.join("Cargo.toml"),
+                format!(
+                    "[package]\nname={package:?}\nversion={version:?}\nedition='2024'\n{library}{extra}"
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn assert_extern_name_metadata(
+        workspace: &Workspace,
+        graph: &Graph,
+        sources: &Sources<'_>,
+        expected: &BTreeSet<&str>,
+    ) -> Result<()> {
+        let metadata = crate::workspace_metadata(
+            workspace,
+            &workspace.root.join("target"),
+            &crate::Registries::default(),
+            Some((graph, sources)),
+        )?;
+        let root = metadata
+            .packages
+            .iter()
+            .find(|package| package.name == "extern-fixture")
+            .context("missing root package")?;
+        for (package, alias) in [
+            ("Inflector", None),
+            ("a-package", Some("renamed-alias")),
+            ("ExplicitCase", Some("ExplicitCase")),
+            ("MixedCase", None),
+        ] {
+            let dependency = root
+                .dependencies
+                .iter()
+                .find(|dependency| dependency.name == package)
+                .context("missing dependency declaration")?;
+            assert_eq!(dependency.rename.as_deref(), alias);
+        }
+        let resolved = metadata.resolve.context("missing resolved metadata")?;
+        let root = resolved
+            .units
+            .iter()
+            .find(|unit| unit.root)
+            .context("missing resolved root")?;
+        assert_eq!(
+            root.dependencies
+                .iter()
+                .map(|edge| edge.alias.as_str())
+                .collect::<BTreeSet<_>>(),
+            *expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_extern_names_preserve_library_targets_and_explicit_aliases() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        extern_name_fixture(&root)?;
+        let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
+        let settings = Settings::default();
+        let toolchain =
+            crate::CompilerIdentity::test_toolchain(&root)?.platforms(None, &settings)?;
+        let sources = Sources::new(&workspace, Lockfile::default(), None, root.join("sources"));
+        let graph = Graph::resolve(
+            &sources,
+            ResolveOptions {
+                selected: workspace.defaults.clone(),
+                features: BTreeSet::new(),
+                default_features: true,
+                all_features: false,
+                dev_dependencies: false,
+                host: toolchain.host.clone(),
+                target: toolchain.target.clone(),
+                source_jobs: std::num::NonZeroUsize::MIN,
+            },
+        )?;
+        let [root_unit] = graph.roots.as_slice() else {
+            bail!("expected one root");
+        };
+        let inflector = graph.units[*root_unit]
+            .edges
+            .iter()
+            .find(|edge| graph.manifest(edge.unit).package.name == "Inflector")
+            .context("missing Inflector dependency")?;
+        // Workspace inheritance and the optional feature keep the manifest
+        // key `Inflector`, even though the Rust extern is `inflector`.
+        assert_eq!(inflector.alias, "inflector");
+        assert!(graph.units[inflector.unit].features.contains("feature-a"));
+        let expected = BTreeSet::from([
+            "inflector",
+            "wire_thing",
+            "ordinary",
+            "renamed_alias",
+            "ExplicitCase",
+            "CustomCase",
+        ]);
+        assert_extern_name_metadata(&workspace, &graph, &sources, &expected)?;
+
+        let options = PlanOptions::default();
+        let (planner, _) = Planner::select(
+            &graph,
+            &workspace,
+            &settings,
+            &toolchain,
+            &options,
+            root.join("intermediate"),
+            root.join("target"),
+        )?
+        .lower()?;
+        let index = planner
+            .nodes
+            .iter()
+            .position(|node| {
+                matches!(
+                    node.action, Action::Compile { unit, script: false, .. } if unit == *root_unit
+                )
+            })
+            .context("missing root compiler action")?;
+        let PlanAction::Compile { command, .. } = planner.prepare(index)?.action else {
+            bail!("expected compiler");
+        };
+        let actual = command
+            .arguments
+            .windows(2)
+            .filter(|pair| pair[0] == b"--extern")
+            .map(|pair| {
+                let value = std::str::from_utf8(&pair[1])?;
+                Ok(value.split_once('=').context("missing extern file")?.0)
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+        assert_eq!(actual, expected);
+        Ok(())
+    }
+
     #[test]
     fn lto_policy_distinguishes_final_links_and_library_consumers() {
         let profile = Profile {
