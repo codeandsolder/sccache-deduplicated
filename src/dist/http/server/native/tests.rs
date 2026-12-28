@@ -4504,7 +4504,7 @@ fn replay_lost_worker_input_commit(
     };
     assert_eq!(replay, input);
     assert_eq!(observed.ticket, offer.ticket);
-    assert!(observed.missing.is_empty());
+    assert_eq!(observed.missing, []);
     client.complete_input(ticket, replay, observed.ticket)?;
     assert_eq!(fault.uploads.load(Ordering::Acquire), before + 1);
     assert_eq!(
