@@ -165,6 +165,12 @@ impl Reservation {
                 return self.transition(NativeJobPhase::Executing, now);
             }
             WorkerExecutionEvent::Sandbox(ExecutionPhase::Preparation) => "prepare_sandbox",
+            WorkerExecutionEvent::Sandbox(ExecutionPhase::PreparationDetail { name, tree }) => {
+                if let Some(trace) = &mut self.trace {
+                    trace.preparation_detail(name, tree.map(|id| id.0));
+                }
+                return false;
+            }
             WorkerExecutionEvent::Sandbox(ExecutionPhase::Process) => "compiler_process",
             WorkerExecutionEvent::Sandbox(ExecutionPhase::Capture) => "capture_outputs",
         };
@@ -224,6 +230,13 @@ impl Shared {
     }
 
     fn execution_phase(&self, job: JobId, event: WorkerExecutionEvent) {
+        if matches!(
+            event,
+            WorkerExecutionEvent::Sandbox(ExecutionPhase::PreparationDetail { .. })
+        ) && !enabled()
+        {
+            return;
+        }
         self.update_phase(job, |entry| entry.execution_event(event, Instant::now()));
     }
 

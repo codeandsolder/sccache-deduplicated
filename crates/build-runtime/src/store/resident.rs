@@ -14,7 +14,7 @@ use super::{
     NativeStore,
     trees::{MountedTree, ReadOnlyView, TreeLease, plan_overlays},
 };
-use crate::{ContentId, ExecutionRoot, TreeId};
+use crate::{ContentId, ExecutionPhase, ExecutionRoot, TreeId};
 
 mod demand;
 
@@ -210,17 +210,20 @@ impl ResidentRuntime {
         persistent: &Path,
         scratch: &Path,
         protected: &[PathBuf],
-        check: &mut crate::Checkpoint<'_>,
+        (check, phase): (&mut crate::Checkpoint<'_>, &mut dyn FnMut(ExecutionPhase)),
     ) -> Result<MountedTree> {
         let key = lease.id();
+        phase(ExecutionPhase::detail("sandbox_view_wait", Some(key)));
         let slot = self.views.weak_slot(key)?;
         let mut memo = crate::checkpoint::lock(&slot, check)?;
         if let Some(view) = memo.upgrade() {
+            phase(ExecutionPhase::detail("sandbox_view_reuse", Some(key)));
             drop(memo);
             self.retain(key, Arc::clone(&view))?;
             return Ok(MountedTree::from_view(view, scratch));
         }
 
+        phase(ExecutionPhase::detail("sandbox_view_construct", Some(key)));
         // Snapshot only the immutable references under the cache lock.
         // Diffing large manifests and all disk/FUSE work happen outside it.
         let candidates = if max_overlays == 0 {
@@ -261,6 +264,7 @@ impl ResidentRuntime {
             }
         }
         if let Some((base_id, view, plan)) = best {
+            phase(ExecutionPhase::detail("sandbox_view_overlay", Some(key)));
             // Overlays are private per action, not published as resident
             // views. There is no shared construction left to serialize.
             drop(memo);
@@ -286,6 +290,7 @@ impl ResidentRuntime {
         check()?;
         *memo = Arc::downgrade(&view);
         drop(memo);
+        phase(ExecutionPhase::detail("sandbox_view_retain", Some(key)));
         self.retain(key, Arc::clone(&view))?;
         Ok(MountedTree::from_view(view, scratch))
     }

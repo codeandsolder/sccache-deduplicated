@@ -83,8 +83,20 @@ pub struct ExecutionPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionPhase {
     Preparation,
+    /// Bounded diagnostics within preparation; this does not change the
+    /// compiler admission phase. The optional identity is an admitted tree.
+    PreparationDetail {
+        name: &'static str,
+        tree: Option<TreeId>,
+    },
     Process,
     Capture,
+}
+
+impl ExecutionPhase {
+    pub(crate) const fn detail(name: &'static str, tree: Option<TreeId>) -> Self {
+        Self::PreparationDetail { name, tree }
+    }
 }
 
 /// An isolated process's captured output and diagnostics.
@@ -746,7 +758,7 @@ fn mount_input_views(
     leases: BTreeMap<BuildPath, Arc<TreeLease>>,
     writable: &BTreeSet<BuildPath>,
     mut remaining_overlays: usize,
-    check: &mut Checkpoint<'_>,
+    (check, phase): (&mut Checkpoint<'_>, &mut dyn FnMut(ExecutionPhase)),
 ) -> Result<BTreeMap<BuildPath, MountedTree>> {
     let protected_system = [
         BuildPath::new(b"/proc".to_vec())?,
@@ -755,6 +767,10 @@ fn mount_input_views(
     let views: BTreeMap<BuildPath, MountedTree> = leases
         .into_iter()
         .map(|(point, lease)| {
+            phase(ExecutionPhase::detail(
+                "sandbox_mount_policy",
+                Some(lease.id()),
+            ));
             check()?;
             // A private output mount or nested explicit input mount
             // shadows its backing root. Do not insert file overlays
@@ -774,12 +790,12 @@ fn mount_input_views(
                 )
                 .map(|path| relative(path, &point).map(Path::to_owned))
                 .collect::<Result<Vec<_>>>()?;
-            let view = store.mount_tree_protected(
+            let view = store.mount_tree_protected_observed(
                 remaining_overlays,
                 lease,
                 scratch,
                 &protected,
-                check,
+                (check, phase),
             )?;
             remaining_overlays -= view.overlay_bindings().count();
             Ok((point, view))
@@ -936,7 +952,9 @@ impl PreparedBuild {
         scratch: &Path,
         inputs: &[Arc<TreeLease>],
         check: &mut Checkpoint<'_>,
+        phase: &mut dyn FnMut(ExecutionPhase),
     ) -> Result<Self> {
+        phase(ExecutionPhase::detail("sandbox_input_closure", None));
         check()?;
         let inputs = admitted_inputs(spec, store, inputs)?;
         let stdin = prepare_stdin(spec.command.stdin, &inputs, scratch, check)?;
@@ -951,6 +969,10 @@ impl PreparedBuild {
                 ))
             })
             .collect::<Result<_>>()?;
+        phase(ExecutionPhase::detail(
+            "sandbox_root_recipe",
+            Some(spec.root.id),
+        ));
         leases.insert(
             root_point.clone(),
             store.resident_recipe(&spec.root, &inputs, check)?,
@@ -967,11 +989,17 @@ impl PreparedBuild {
         ]) {
             require_directory(&root, host_path(&path[1..]))?;
         }
+        phase(ExecutionPhase::detail("sandbox_incremental_seed", None));
         let incremental = IncrementalWorkspace::prepare(spec, store, scratch, &root, check)?;
+        phase(ExecutionPhase::detail(
+            "sandbox_response_lower",
+            Some(root.id()),
+        ));
         // Derive the incremental family from the logical command before
         // lowering its arguments into physical response files.
         let (physical_root, invocation) = response::lower(spec, store, &root, check)?;
         leases.insert(root_point.clone(), physical_root);
+        phase(ExecutionPhase::detail("sandbox_writable_layout", None));
         let writable = writable_locations(spec, &leases)?;
         // Reuse immutable compressed FUSE views. Only output parents
         // normally need private scratch.
@@ -983,11 +1011,22 @@ impl PreparedBuild {
         } else {
             overlay_capacity(&invocation, &leases, &writable, incremental.is_some())
         };
-        let mut views =
-            mount_input_views(spec, store, scratch, leases, &writable, capacity, check)?;
+        let mut views = mount_input_views(
+            spec,
+            store,
+            scratch,
+            leases,
+            &writable,
+            capacity,
+            (check, phase),
+        )?;
         for path in &writable {
             check()?;
-            let (point, _) = backing(&views, path)?;
+            let (point, view) = backing(&views, path)?;
+            phase(ExecutionPhase::detail(
+                "sandbox_writable_region",
+                Some(view.target_lease().id()),
+            ));
             let point = point.clone();
             let relative = relative(path, &point)?.to_owned();
             views
@@ -995,6 +1034,7 @@ impl PreparedBuild {
                 .context("native input view missing")?
                 .mark_writable(&relative, check)?;
         }
+        phase(ExecutionPhase::detail("sandbox_bindings", None));
         let mut plan = sandbox_plan_with_views(&views, &writable, check)?;
         if let Some(workspace) = &incremental {
             plan.bind(
@@ -1003,6 +1043,7 @@ impl PreparedBuild {
                 MountAccess::Writable,
             )?;
         }
+        phase(ExecutionPhase::detail("sandbox_output_locations", None));
         let immutable_root = immutable_input_root(spec, &inputs)?;
         let outputs = capture_locations(spec, &views, &writable, immutable_root.as_ref(), check)?;
         check()?;
@@ -1460,6 +1501,7 @@ fn execute_inner(
     let ExecutionObserver { mut phase, early } = observer;
     let started = Instant::now();
     phase(ExecutionPhase::Preparation);
+    phase(ExecutionPhase::detail("sandbox_validate", None));
     spec.validate()?;
     ensure!(
         budget
@@ -1486,7 +1528,9 @@ fn execute_inner(
     };
     let mut check = || control.check();
     check()?;
-    let mut build = PreparedBuild::prepare(spec, store, &policy.scratch, inputs, &mut check)?;
+    let mut build =
+        PreparedBuild::prepare(spec, store, &policy.scratch, inputs, &mut check, &mut phase)?;
+    phase(ExecutionPhase::detail("sandbox_early_capture", None));
     check()?;
     let mut early = early
         .filter(|observer| !observer.outputs.is_empty())

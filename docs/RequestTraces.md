@@ -141,6 +141,21 @@ change. Do not mix the trace-aware binaries with the previous protocol.
 The database can be installed before the coordinated rollout. No synthetic
 benchmark records should be imported into production.
 
+### Worker sandbox preparation intervals
+
+Worker `prepare_sandbox` remains the exclusive preparation phase. Bounded
+parallel diagnostic intervals identify input closure, recipe composition,
+incremental seed, response lowering, writable layout, immutable view policy,
+flight wait, construction or reuse, retention, private writable regions,
+binding and output preparation. View intervals carry the exact admitted tree
+identity in `sccache.input_tree` (never a filesystem path or metric label).
+A wait followed by construction distinguishes a producer from a reused view;
+a terminal wait with no following view event remains a wait. Retention covers
+the bounded view cache's retirement work, including possible FUSE teardown.
+At most 64 intervals per worker job are exported; the first intervals and the
+latest interval survive truncation, recorded by
+`sccache.omitted_preparation_intervals` on the worker root.
+
 ### C/C++ preparation intervals
 
 The `c_preprocessor` and `c_preprocessor_tokenless` intervals denote actual

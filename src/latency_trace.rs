@@ -225,6 +225,14 @@ mod export;
 #[cfg(feature = "trace-export")]
 mod spool;
 
+const MAX_PREPARATION_DETAILS: usize = 64;
+
+struct PreparationDetail {
+    name: &'static str,
+    tree: Option<[u8; 32]>,
+    start: u64,
+}
+
 /// Records successive worker phases, including queue and publication waits.
 /// The owned guard crosses queue handoffs; no thread-local scope is required.
 pub struct PhaseTrace {
@@ -233,6 +241,9 @@ pub struct PhaseTrace {
     phase: &'static str,
     phase_start: u64,
     spans: Vec<LatencySpan>,
+    preparation: Option<PreparationDetail>,
+    preparation_spans: Vec<LatencySpan>,
+    omitted_preparation_spans: u64,
 }
 
 impl PhaseTrace {
@@ -254,6 +265,9 @@ impl PhaseTrace {
             phase: first_phase,
             phase_start: start,
             spans: Vec::new(),
+            preparation: None,
+            preparation_spans: Vec::new(),
+            omitted_preparation_spans: 0,
         }
     }
 
@@ -277,9 +291,51 @@ impl PhaseTrace {
         ));
     }
 
+    fn close_preparation_detail(&mut self, now: u64) {
+        let Some(detail) = self.preparation.take() else {
+            return;
+        };
+        let mut span = LatencySpan::child(
+            self.root.context,
+            self.root.service,
+            detail.name,
+            detail.start,
+            now,
+        );
+        span.attributes
+            .push(("sccache.span_kind", "interval".into()));
+        if let Some(tree) = detail.tree {
+            span.attributes.push((
+                "sccache.input_tree",
+                blake3::Hash::from_bytes(tree).to_hex().to_string(),
+            ));
+        }
+        if self.preparation_spans.len() < MAX_PREPARATION_DETAILS {
+            self.preparation_spans.push(span);
+        } else if let Some(last) = self.preparation_spans.last_mut() {
+            // Keep the first stages and the latest interval at the bound,
+            // so a late cancellation can still identify its blocked operation.
+            *last = span;
+            self.omitted_preparation_spans = self.omitted_preparation_spans.saturating_add(1);
+        }
+    }
+
+    /// Attribute preparation without changing the enclosing phase or
+    /// queue accounting. Tree identities are trace attributes, not metric labels.
+    pub fn preparation_detail(&mut self, name: &'static str, tree: Option<[u8; 32]>) {
+        let now = self.timestamp();
+        self.close_preparation_detail(now);
+        self.preparation = Some(PreparationDetail {
+            name,
+            tree,
+            start: now,
+        });
+    }
+
     pub fn phase(&mut self, phase: &'static str) {
         if self.phase != phase {
             let now = self.timestamp();
+            self.close_preparation_detail(now);
             self.close_phase(now);
             self.phase = phase;
             self.phase_start = now;
@@ -297,8 +353,16 @@ impl PhaseTrace {
 impl Drop for PhaseTrace {
     fn drop(&mut self) {
         let now = self.timestamp();
+        self.close_preparation_detail(now);
         self.close_phase(now);
         self.root.end = now;
+        if self.omitted_preparation_spans != 0 {
+            self.root.attributes.push((
+                "sccache.omitted_preparation_intervals",
+                self.omitted_preparation_spans.to_string(),
+            ));
+        }
+        self.spans.append(&mut self.preparation_spans);
         self.spans.push(self.root.clone());
         submit(std::mem::take(&mut self.spans));
     }
@@ -307,6 +371,43 @@ impl Drop for PhaseTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_preparation_intervals_preserve_coarse_phase_and_latest_identity() {
+        let mut trace = PhaseTrace::new(
+            TraceContext::request("worker-preparation"),
+            "sccache-worker",
+            "worker_job",
+            "prepare_sandbox",
+            Vec::new(),
+        );
+        trace.preparation_detail("sandbox_view_wait", Some([1; 32]));
+        trace.preparation_detail("sandbox_view_construct", Some([1; 32]));
+        for _ in 2..MAX_PREPARATION_DETAILS {
+            trace.preparation_detail("sandbox_writable_region", Some([2; 32]));
+        }
+        trace.preparation_detail("sandbox_view_wait", Some([3; 32]));
+        trace.preparation_detail("sandbox_view_reuse", Some([3; 32]));
+        assert_eq!(trace.phase, "prepare_sandbox");
+        assert!(trace.spans.is_empty());
+        trace.phase("compiler_process");
+        assert_eq!(trace.spans.len(), 1);
+        assert_eq!(trace.spans[0].name, "prepare_sandbox");
+        assert_eq!(trace.preparation_spans.len(), MAX_PREPARATION_DETAILS);
+        assert_eq!(trace.omitted_preparation_spans, 2);
+        let last = trace
+            .preparation_spans
+            .last()
+            .expect("latest interval retained");
+        assert_eq!(last.name, "sandbox_view_reuse");
+        assert!(
+            last.attributes
+                .iter()
+                .any(|(key, value)| *key == "sccache.input_tree"
+                    && *value == blake3::Hash::from_bytes([3; 32]).to_hex().to_string())
+        );
+        assert!(trace.preparation.is_none());
+    }
 
     #[test]
     fn trace_identity_is_independent_of_cache_identity() {
