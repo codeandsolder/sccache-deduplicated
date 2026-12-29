@@ -14,7 +14,7 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 mod operations;
@@ -495,6 +495,7 @@ struct IntermediateState {
     // No global lock is held during a network read. One verified file per
     // content identity is shared by all aliases in this mount.
     spools: Arc<spool::Cache>,
+    publication_slots: tokio::sync::Semaphore,
     scratch: PathBuf,
 }
 impl IntermediateState {
@@ -720,6 +721,97 @@ impl IntermediateState {
     }
 }
 
+/// Timings for a verified intermediate copied into an independent stage.
+#[derive(Debug)]
+pub struct PublicationCopy {
+    pub queue: Duration,
+    pub open: Duration,
+    pub copy: Duration,
+    pub cloned: bool,
+}
+
+/// Publish from the same verified spool used by the build's FUSE mount.
+/// The caller keeps the mount and its retention lease alive.
+pub struct PublicationCopier {
+    state: Arc<IntermediateState>,
+    runtime: tokio::runtime::Handle,
+    device: u64,
+}
+
+impl PublicationCopier {
+    /// Copy an exact, pinned attachment into an independent private file.
+    /// Return None for ordinary files or other mounts without opening their
+    /// data; the caller retains its usual bounded copy path.
+    ///
+    /// # Errors
+    /// Attachment mutation, failed authorization or destination I/O.
+    pub fn copy_retained(
+        &self,
+        input: &crate::PinnedInput,
+        destination: &File,
+    ) -> Result<Option<PublicationCopy>> {
+        if input.file().metadata()?.dev() != self.device {
+            return Ok(None);
+        }
+        let Some(observation) = intermediate_observation(input)? else {
+            return Ok(None);
+        };
+        ensure!(
+            observation.reference.session == self.state.session,
+            "foreign publication attachment"
+        );
+        // Match the mount's existing content parallelism instead of allowing
+        // every ready graph node to issue bulk disk copies simultaneously.
+        // This lane does not hold a FUSE metadata or content worker.
+        let waiting = Instant::now();
+        let _slot = self
+            .runtime
+            .block_on(self.state.publication_slots.acquire())?;
+        let queue = waiting.elapsed();
+        let start = Instant::now();
+        // Use the mount's existing singleflight, resource budget and verified
+        // spool. A second daemon request could redownload already-open bytes.
+        let pin = self
+            .runtime
+            .block_on(self.state.spool(observation.reference))?;
+        let source = pin.reader()?;
+        let source_metadata = source.metadata()?;
+        let destination_metadata = destination.metadata()?;
+        ensure!(
+            destination_metadata.is_file()
+                && (source_metadata.dev(), source_metadata.ino())
+                    != (destination_metadata.dev(), destination_metadata.ino()),
+            "publication destination must be an independent regular inode"
+        );
+        let open = start.elapsed();
+        let size = observation.reference.blob.size;
+        let copy_start = Instant::now();
+        destination.set_len(0)?;
+        let cloned = crate::try_reflink(source, destination)?;
+        if !cloned {
+            destination.set_len(0)?;
+            copy_private_file(source, destination, size)?;
+        }
+        let copy = copy_start.elapsed();
+        ensure!(
+            destination.metadata()?.len() == size,
+            "intermediate publication length mismatch"
+        );
+        // Even a republished same-content inode has a new attachment generation.
+        ensure!(
+            intermediate_observation(input)? == Some(observation),
+            "intermediate attachment changed during publication"
+        );
+        input.verify()?;
+        Ok(Some(PublicationCopy {
+            queue,
+            open,
+            copy,
+            cloned,
+        }))
+    }
+}
+
 /// Owns the background filesystem and unmounts it on drop.
 pub struct IntermediateMount {
     _session: FuseSession,
@@ -728,6 +820,26 @@ pub struct IntermediateMount {
 }
 
 impl IntermediateMount {
+    /// Share the mounted namespace's verified spool for final publication.
+    ///
+    /// # Errors
+    /// The caller's mount no longer identifies this session.
+    pub fn publication_copier(&self, mount: &Path) -> Result<PublicationCopier> {
+        let root = File::open(mount)?;
+        ensure!(is_fuse(&root)?, "publication mount is not FUSE");
+        let mut token = [0; 32];
+        ensure!(
+            rfs::fgetxattr(&root, SESSION_XATTR, &mut token[..])? == token.len()
+                && Ticket(token) == self.state.session,
+            "publication mount belongs to another session"
+        );
+        Ok(PublicationCopier {
+            state: Arc::clone(&self.state),
+            runtime: self.runtime.clone(),
+            device: root.metadata()?.dev(),
+        })
+    }
+
     /// Mount immutable package sources sharing this build's content lease and cache.
     /// The registry mount must be dropped before this intermediate mount.
     /// # Errors
@@ -778,6 +890,7 @@ fn mount_with_limits(
         session,
         content,
         scratch: scratch.to_owned(),
+        publication_slots: tokio::sync::Semaphore::new(CONTENT_WORKERS),
         spools: Arc::new(spool::Cache::new(
             scratch,
             limits,

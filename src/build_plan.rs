@@ -14,12 +14,14 @@ use std::{
     process::{Command, Stdio},
     sync::mpsc,
     thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use sccache_build::{
     ArtifactPublication, BuildGraph, BuildPath, CommandSpec, PinnedInput, PlanAction,
     PlanCompletion, PlanNode, ScriptCompletion, ScriptOutputs,
+    intermediate_fs::{PublicationCopier, PublicationCopy},
 };
 
 use crate::{
@@ -55,10 +57,101 @@ fn invocation(
     }
 }
 
+#[derive(Default)]
+struct PublicationStats {
+    files: usize,
+    retained_files: usize,
+    cloned_files: usize,
+    logical_bytes: u64,
+    allocated_bytes: u64,
+    queue: Duration,
+    open: Duration,
+    copy: Duration,
+    stage: Duration,
+    persist: Duration,
+}
+
+impl PublicationStats {
+    fn trace(&self, start: u64, failed: bool) {
+        use crate::latency_trace::{self, LatencySpan};
+        let mut span = LatencySpan::standalone(
+            "sccache-client",
+            "planner_artifact_publication",
+            start,
+            latency_trace::unix_nanos(),
+        );
+        span.error = failed;
+        span.attributes = vec![
+            ("sccache.publication.files", self.files.to_string()),
+            (
+                "sccache.publication.retained_files",
+                self.retained_files.to_string(),
+            ),
+            (
+                "sccache.publication.cloned_files",
+                self.cloned_files.to_string(),
+            ),
+            (
+                "sccache.publication.logical_bytes",
+                self.logical_bytes.to_string(),
+            ),
+            (
+                "sccache.publication.staged_allocated_bytes",
+                self.allocated_bytes.to_string(),
+            ),
+            (
+                "sccache.publication.queue_ns",
+                self.queue.as_nanos().to_string(),
+            ),
+            (
+                "sccache.publication.open_ns",
+                self.open.as_nanos().to_string(),
+            ),
+            (
+                "sccache.publication.copy_ns",
+                self.copy.as_nanos().to_string(),
+            ),
+            (
+                "sccache.publication.stage_ns",
+                self.stage.as_nanos().to_string(),
+            ),
+            (
+                "sccache.publication.persist_ns",
+                self.persist.as_nanos().to_string(),
+            ),
+        ];
+        latency_trace::submit(vec![span]);
+    }
+}
+
+fn copy_ordinary(
+    input: &PinnedInput,
+    destination: &mut impl Write,
+    size: u64,
+) -> Result<PublicationCopy> {
+    let time = Instant::now();
+    let mut input = input.open_data()?;
+    let open = time.elapsed();
+    let time = Instant::now();
+    // Bound the copy to the observed length, then verify the original
+    // inode after the copy. A growing or truncated input is not a result.
+    let copied = io::copy(&mut (&mut input).take(size), destination)?;
+    ensure!(copied == size, "incomplete publication source");
+    Ok(PublicationCopy {
+        queue: Duration::ZERO,
+        open,
+        copy: time.elapsed(),
+        cloned: false,
+    })
+}
+
 fn stage_publication(
     directories: &mut StageDirectories,
     artifact: &ArtifactPublication,
+    copier: Option<&PublicationCopier>,
+    stats: &mut PublicationStats,
 ) -> Result<StagedFile> {
+    let started = Instant::now();
     let source = artifact.source.as_path();
     let destination = artifact.destination.as_path();
     // Pin the completed regular inode, rather than reopening the source
@@ -66,20 +159,34 @@ fn stage_publication(
     let pinned = PinnedInput::open(source, true)
         .with_context(|| format!("pin publication source {}", source.display()))?;
     let size = pinned.size()?;
-    let mut input = pinned.open_data()?;
-    let permissions = input.metadata()?.permissions();
+    let permissions = pinned.file().metadata()?.permissions();
     let parent = destination.parent().context("publication has no parent")?;
     let (stage, mut output) = directories.create(parent)?;
-    // Bound the copy to the observed length, then verify the original
-    // inode after the copy. A growing or truncated input is not a result.
-    let copied = io::copy(&mut (&mut input).take(size), &mut output)?;
-    ensure!(
-        copied == size,
-        "incomplete publication source {}",
-        source.display()
-    );
+    let retained = copier
+        .map(|copier| copier.copy_retained(&pinned, &output))
+        .transpose()?
+        .flatten();
+    let used_retained = retained.is_some();
+    let copy = match retained {
+        Some(copy) => copy,
+        None => copy_ordinary(&pinned, &mut output, size)
+            .with_context(|| format!("copy publication source {}", source.display()))?,
+    };
     pinned.verify()?;
     output.set_permissions(permissions)?;
+    let metadata = output.metadata()?;
+    ensure!(metadata.len() == size, "publication length mismatch");
+    stats.files += 1;
+    stats.retained_files += usize::from(used_retained);
+    stats.cloned_files += usize::from(copy.cloned);
+    stats.logical_bytes = stats.logical_bytes.saturating_add(size);
+    stats.allocated_bytes = stats
+        .allocated_bytes
+        .saturating_add(metadata.blocks().saturating_mul(512));
+    stats.queue += copy.queue;
+    stats.open += copy.open;
+    stats.copy += copy.copy;
+    stats.stage += started.elapsed();
     Ok(stage)
 }
 
@@ -87,16 +194,37 @@ fn stage_publication(
 /// any destination. Each name changes atomically; an unreadable or changed
 /// source cannot leave a partial publication, and source/destination aliases
 /// cannot feed newly published bytes into a later copy.
-pub fn publish(artifacts: &[ArtifactPublication]) -> Result<()> {
+pub fn publish(
+    artifacts: &[ArtifactPublication],
+    copier: Option<&PublicationCopier>,
+) -> Result<()> {
+    let start = (!artifacts.is_empty() && crate::latency_trace::enabled())
+        .then(crate::latency_trace::unix_nanos);
+    let mut stats = PublicationStats::default();
+    let result = publish_staged(artifacts, copier, &mut stats);
+    if let Some(start) = start {
+        stats.trace(start, result.is_err());
+    }
+    result
+}
+
+fn publish_staged(
+    artifacts: &[ArtifactPublication],
+    copier: Option<&PublicationCopier>,
+    stats: &mut PublicationStats,
+) -> Result<()> {
     let mut directories = StageDirectories::default();
     let staged = artifacts
         .iter()
-        .map(|artifact| stage_publication(&mut directories, artifact))
+        .map(|artifact| stage_publication(&mut directories, artifact, copier, stats))
         .collect::<Result<Vec<_>>>()?;
-    for (artifact, stage) in artifacts.iter().zip(staged) {
-        stage.persist(artifact.destination.as_path())?;
-    }
-    Ok(())
+    let start = Instant::now();
+    let result = artifacts
+        .iter()
+        .zip(staged)
+        .try_for_each(|(artifact, stage)| stage.persist(artifact.destination.as_path()));
+    stats.persist = start.elapsed();
+    result
 }
 
 /// Cargo's compiler templates use structured rustc diagnostics. Render the
@@ -244,6 +372,7 @@ pub fn execute_node(
     session: &CompileSession<'_>,
     node: &PlanNode,
     artifact_ready: &(dyn Fn(&BuildPath) -> Result<()> + Sync),
+    copier: &PublicationCopier,
     mut observe: impl FnMut(&CommandSpec, &serde_json::Value) -> Result<()>,
 ) -> Result<PlanCompletion> {
     node.validate()?;
@@ -297,7 +426,7 @@ pub fn execute_node(
             return execute_script(command, outputs, |process| session.execute_process(process))
                 .map(PlanCompletion::BuildScript);
         }
-        PlanAction::Publish { artifacts } => publish(artifacts)?,
+        PlanAction::Publish { artifacts } => publish(artifacts, Some(copier))?,
     }
     for output in &node.required_outputs {
         ensure!(
@@ -681,12 +810,45 @@ mod tests {
         fs::write(&output, b"old result")?;
         fs::set_permissions(&input, fs::Permissions::from_mode(0o751))?;
         let original = fs::File::open(&output)?;
-        publish(&[publication(&input, &output)?])?;
+        publish(&[publication(&input, &output)?], None)?;
         assert_eq!(fs::read(&output)?, b"new result");
         assert_eq!(fs::metadata(&output)?.permissions().mode() & 0o777, 0o751);
         let mut bytes = Vec::new();
         (&original).read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"old result");
+        Ok(())
+    }
+
+    #[test]
+    fn published_file_keeps_source_independent_after_mutation() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        let sparse = fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&source)?;
+        sparse.set_len(2 * 1024 * 1024)?;
+        sparse.write_all_at(b"tail", 2 * 1024 * 1024 - 4)?;
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o751))?;
+        let output = [publication(&source, &destination)?];
+        publish(&output, None)?;
+        assert_eq!(fs::read(&source)?, fs::read(&destination)?);
+        assert_eq!(
+            fs::metadata(&destination)?.permissions().mode() & 0o777,
+            0o751
+        );
+        assert_ne!(
+            fs::metadata(&source)?.ino(),
+            fs::metadata(&destination)?.ino()
+        );
+        fs::write(&destination, b"changed")?;
+        assert_eq!(fs::metadata(&source)?.len(), 2 * 1024 * 1024);
+        let mut tail = [0; 4];
+        sparse.read_exact_at(&mut tail, 2 * 1024 * 1024 - 4)?;
+        assert_eq!(&tail, b"tail");
         Ok(())
     }
 
@@ -704,7 +866,10 @@ mod tests {
         let second = root.path().join("second");
         fs::write(&first, b"first")?;
         fs::write(&second, b"second")?;
-        publish(&[publication(&first, &second)?, publication(&second, &first)?])?;
+        publish(
+            &[publication(&first, &second)?, publication(&second, &first)?],
+            None,
+        )?;
         assert_eq!(fs::read(&first)?, b"second");
         assert_eq!(fs::read(&second)?, b"first");
         assert_eq!(fs::read_dir(root.path())?.count(), 2);
@@ -725,7 +890,7 @@ mod tests {
             publication(&source, &first)?,
             publication(&missing, &second)?,
         ];
-        assert!(publish(&artifacts).is_err());
+        assert!(publish(&artifacts, None).is_err());
         assert_eq!(fs::read(&first)?, b"old first");
         assert_eq!(fs::read(&second)?, b"old second");
         assert_eq!(fs::read_dir(root.path())?.count(), 3);
@@ -739,7 +904,7 @@ mod tests {
             rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
             0,
         )?;
-        assert!(publish(&artifacts).is_err());
+        assert!(publish(&artifacts, None).is_err());
         assert_eq!(fs::read(&first)?, b"old first");
         assert_eq!(fs::read(&second)?, b"old second");
         assert_eq!(fs::read_dir(root.path())?.count(), 4);

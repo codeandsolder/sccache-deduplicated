@@ -153,11 +153,16 @@ mod tests {
     use std::{
         fs,
         io::Write,
-        sync::{Arc, mpsc},
+        os::unix::fs::PermissionsExt,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
         time::Duration,
     };
 
-    struct Content(IntermediateReference);
+    struct Content(IntermediateReference, AtomicUsize);
 
     impl IntermediateContent for Content {
         fn authorize(&self, reference: IntermediateReference) -> Result<()> {
@@ -165,14 +170,17 @@ mod tests {
             Ok(())
         }
 
-        fn fetch(&self, _: IntermediateReference, _: &mut dyn Write) -> Result<()> {
-            anyhow::bail!("readiness must not fetch metadata bytes")
+        fn fetch(&self, reference: IntermediateReference, output: &mut dyn Write) -> Result<()> {
+            self.authorize(reference)?;
+            self.1.fetch_add(1, Ordering::SeqCst);
+            output.write_all(b"metadata")?;
+            Ok(())
         }
     }
 
     #[test]
     fn completion_does_not_require_a_quiescent_notification_queue() -> Result<()> {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::AtomicBool;
         let root = tempfile::tempdir()?;
         let path = root.path().join("not-produced");
         let fd = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
@@ -241,13 +249,9 @@ mod tests {
                 size: 8,
             },
         };
-        let _mount = mount_intermediates(
-            &mount,
-            &backing,
-            &spool,
-            reference.session,
-            Arc::new(Content(reference)),
-        )?;
+        let content = Arc::new(Content(reference, AtomicUsize::new(0)));
+        let filesystem =
+            mount_intermediates(&mount, &backing, &spool, reference.session, content.clone())?;
         let destination = BuildPath::new(
             mount
                 .join("lib.rmeta")
@@ -271,6 +275,28 @@ mod tests {
                 assert_eq!(receive.recv_timeout(Duration::from_secs(5))?, destination);
                 Ok(())
             },
-        )
+        )?;
+        assert_eq!(content.1.load(Ordering::SeqCst), 0);
+        fs::set_permissions(destination.as_path(), fs::Permissions::from_mode(0o751))?;
+        let final_path = root.path().join("final");
+        let copier = filesystem.publication_copier(&mount)?;
+        super::super::publish(
+            &[sccache_build::ArtifactPublication {
+                source: destination.clone(),
+                destination: BuildPath::new(
+                    final_path.clone().into_os_string().into_encoded_bytes(),
+                )?,
+            }],
+            Some(&copier),
+        )?;
+        assert_eq!(fs::read(&final_path)?, b"metadata");
+        assert_eq!(
+            fs::metadata(&final_path)?.permissions().mode() & 0o777,
+            0o751
+        );
+        fs::write(&final_path, b"changed")?;
+        assert_eq!(fs::read(destination.as_path())?, b"metadata");
+        assert_eq!(content.1.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 }

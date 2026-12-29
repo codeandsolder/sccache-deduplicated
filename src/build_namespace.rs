@@ -421,6 +421,21 @@ impl BuildNamespace {
             .content
             .clone())
     }
+    /// Acquire a handle to the exact build's shared verified publication spool.
+    pub fn publication_copier(
+        &self,
+    ) -> Result<crate::build_runtime::intermediate_fs::PublicationCopier> {
+        let mounted = self
+            .mounted
+            .lock()
+            .map_err(|_| anyhow::anyhow!("build namespace lock poisoned"))?;
+        mounted
+            .as_ref()
+            .context("missing intermediate mount")?
+            .filesystem
+            .publication_copier(&self.intermediate)
+    }
+
     /// Lazily create a read-only registry view on the same content lease.
     pub fn registry(
         &self,
