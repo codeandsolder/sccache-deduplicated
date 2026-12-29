@@ -278,6 +278,44 @@ mod cleanup_tests {
     use crate::{NativeStore, TreeEntry, TreePath};
     use std::fs::File;
 
+    fn verify_private_region(
+        region: &Path,
+        physical: &File,
+        bytes: &[u8],
+        metadata: TreeMetadata,
+        directory: TreeMetadata,
+    ) -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let path = region.join("source.rlib");
+        let stat = fs::metadata(&path)?;
+        assert_eq!(stat.mode() & 0o7777, metadata.mode);
+        assert_eq!(region.metadata()?.mode() & 0o7777, directory.mode & 0o777);
+        assert_eq!(stat.mtime(), metadata.modified.seconds);
+        assert_eq!(stat.mtime_nsec(), i64::from(metadata.modified.nanoseconds));
+        assert_eq!(
+            region.metadata()?.mtime_nsec(),
+            i64::from(directory.modified.nanoseconds)
+        );
+        assert_eq!(stat.nlink(), 2);
+        assert_eq!(stat.ino(), fs::metadata(region.join("alias.rlib"))?.ino());
+        assert_ne!(
+            (stat.dev(), stat.ino()),
+            (physical.metadata()?.dev(), physical.metadata()?.ino())
+        );
+        assert_eq!(fs::read(&path)?, bytes);
+        assert_eq!(
+            fs::read_link(region.join("tool-link"))?,
+            Path::new("source.rlib")
+        );
+        assert!(!region.join("out-adjacent").exists());
+        fs::write(&path, b"private changed data")?;
+        assert_eq!(
+            fs::read(region.join("alias.rlib"))?,
+            b"private changed data"
+        );
+        Ok(())
+    }
+
     #[test]
     fn writable_region_uses_reflink_or_cross_device_copy_without_sharing_inodes() -> Result<()> {
         use std::{io::Read as _, os::unix::fs::MetadataExt as _};
@@ -348,33 +386,7 @@ mod cleanup_tests {
             if clone_supported { 0 } else { blob.size }
         );
         for region in [&same, &other] {
-            let path = region.join("source.rlib");
-            let stat = fs::metadata(&path)?;
-            assert_eq!(stat.mode() & 0o7777, metadata.mode);
-            assert_eq!(region.metadata()?.mode() & 0o7777, directory.mode & 0o777);
-            assert_eq!(stat.mtime(), metadata.modified.seconds);
-            assert_eq!(stat.mtime_nsec(), i64::from(metadata.modified.nanoseconds));
-            assert_eq!(
-                region.metadata()?.mtime_nsec(),
-                i64::from(directory.modified.nanoseconds)
-            );
-            assert_eq!(stat.nlink(), 2);
-            assert_eq!(stat.ino(), fs::metadata(region.join("alias.rlib"))?.ino());
-            assert_ne!(
-                (stat.dev(), stat.ino()),
-                (physical.metadata()?.dev(), physical.metadata()?.ino())
-            );
-            assert_eq!(fs::read(&path)?, bytes);
-            assert_eq!(
-                fs::read_link(region.join("tool-link"))?,
-                Path::new("source.rlib")
-            );
-            assert!(!region.join("out-adjacent").exists());
-            fs::write(&path, b"private changed data")?;
-            assert_eq!(
-                fs::read(region.join("alias.rlib"))?,
-                b"private changed data"
-            );
+            verify_private_region(region, &physical, &bytes, metadata, directory)?;
         }
         let mut original = Vec::new();
         lease.open_blob(blob.id)?.read_to_end(&mut original)?;
