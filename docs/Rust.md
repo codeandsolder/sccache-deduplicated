@@ -286,9 +286,13 @@ participate. The package manifest, explicitly declared auxiliary inputs and
 graph-owned prerequisite artifacts are separate inputs; generated build output
 directories are separate graph edges. File-local, textually scoped single-arm
 `macro_rules!` literal captures can forward file names through nested calls to
-`include!`, `include_bytes!` and `include_str!`. Substitution is bounded; paths
-requiring unsupported expansion (including qualified, imported or repeated
-macro patterns) must still be declared in package metadata. Immutable registry
+`include!`, `include_bytes!` and `include_str!`. A single flat repeated list
+of `identifier => literal` pairs can expand a single repeated body. Identical
+explicit `cfg` guards on a definition and invocation are supported without
+assuming feature values or resolving unmatched shadows. Substitution and list
+size are bounded; paths requiring unsupported expansion (including qualified,
+imported, nested or other repeated macro patterns) must still be declared in
+package metadata. Immutable registry
 packages retain their selected source tree, and their reachable Rust sources
 select the program environment inputs.
 Native link candidates and the selected toolchain are inputs to the action.
