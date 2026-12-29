@@ -561,6 +561,11 @@ impl ProbeMemo {
     /// Synchronous queries already running under an admitted blocking
     /// preparation use exactly the same verified transaction as detection.
     pub(super) fn run_sync(&self, invocation: &Invocation) -> Result<Output> {
+        self.run_sync_observed(invocation).map(|(output, _)| output)
+    }
+
+    /// The caller can distinguish a witnessed replay from an actual execution.
+    pub(super) fn run_sync_observed(&self, invocation: &Invocation) -> Result<(Output, bool)> {
         super::preparation::with_discovery_control(|control| {
             self.run_controlled(invocation, control)
         })
@@ -570,7 +575,7 @@ impl ProbeMemo {
         &self,
         invocation: &Invocation,
         control: &QueryControl<'_>,
-    ) -> Result<Output> {
+    ) -> Result<(Output, bool)> {
         control.check()?;
         // An initial PATH search occurs before the tracer attaches.
         // Opaque scripts may also reenter the managed daemon. Explicitly opaque
@@ -578,11 +583,15 @@ impl ProbeMemo {
         if invocation.capture_only || !invocation.witnessable() {
             return invocation
                 .execute(DiscoveryMode::CaptureOnly, control)
-                .map(|(output, _)| output);
+                .map(|(output, _)| (output, false));
         }
         // A shared slot retains the first observed result. If it is scoped
         // to another directory, use an independent per-directory slot. Do
         // not replace the first observation or serialize unrelated queries.
+        let observe = |candidate| {
+            let (output, update) = Self::query_record(invocation, candidate, control)?;
+            Ok(((output, matches!(update, RecordUpdate::Keep)), update))
+        };
         let key = invocation.shared_key();
         let result = self.transact_record(key, control, |candidate| {
             if let Some(Record::Observed(entry)) = &candidate
@@ -590,18 +599,42 @@ impl ProbeMemo {
             {
                 return Ok((None, RecordUpdate::Keep));
             }
-            Self::query_record(invocation, candidate, control)
-                .map(|(output, update)| (Some(output), update))
+            observe(candidate).map(|(output, update)| (Some(output), update))
         })?;
         control.check()?;
         if let Some(output) = result {
             return Ok(output);
         }
-        let output = self.transact_record(invocation.key(), control, |candidate| {
-            Self::query_record(invocation, candidate, control)
-        })?;
+        let output = self.transact_record(invocation.key(), control, observe)?;
         control.check()?;
         Ok(output)
+    }
+
+    /// One actual compiler observation on cold. Retain only successful clean
+    /// output under the authenticated caller scope, complete command (including
+    /// cwd, stdin, env and logical sysroot) and positively identified runtime.
+    pub(super) fn run_inspection(
+        &self,
+        invocation: &Invocation,
+        identity: ContentId,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(Output, bool)> {
+        let key = sccache_binary_codec::encoding().digest(
+            b"authenticated-cargo-inspection-complete-output-v1",
+            &(identity, invocation.key().0),
+        )?;
+        let (output, hit) = self.memo_immutable_value(
+            key,
+            false,
+            || {
+                super::preparation::with_discovery_control(|control| {
+                    let (output, _) = invocation.execute(DiscoveryMode::CaptureOnly, control)?;
+                    Ok(CapturedOutput::new(&output))
+                })
+            },
+            |out| out.status == 0 && out.stderr.is_empty() && current(),
+        )?;
+        Ok((output.output(), hit))
     }
 
     /// Synthetic queries depend on the identified compiler, explicit query
@@ -890,6 +923,44 @@ mod tests {
     use super::*;
     use anyhow::Result;
     use std::time::Duration;
+
+    #[test]
+    fn inspection_fact_retention_requires_same_closure_and_clean_terminal_output() -> Result<()> {
+        let cwd = tempfile::tempdir()?;
+        let memo = ProbeMemo::default();
+        let invocation = |text: &str| {
+            Invocation::new(
+                Path::new("/usr/bin/printf"),
+                cwd.path(),
+                &[],
+                vec!["%s".into(), text.into()],
+                None,
+            )
+        };
+        let id = ContentId::of(b"first loader");
+        let bad = Invocation::new(
+            Path::new("/usr/bin/printf"),
+            cwd.path(),
+            &[],
+            vec!["%".into()],
+            None,
+        );
+        for _ in 0..2 {
+            let (out, hit) = memo.run_inspection(&bad, id, || true)?;
+            assert!(!hit && !out.status.success() && !out.stderr.is_empty());
+        }
+        let (first, hit) = memo.run_inspection(&invocation("one"), id, || false)?;
+        assert!(!hit && first.stdout == b"one");
+        assert!(!memo.run_inspection(&invocation("one"), id, || true)?.1);
+        assert!(memo.run_inspection(&invocation("one"), id, || true)?.1);
+        assert!(!memo.run_inspection(&invocation("two"), id, || true)?.1);
+        assert!(
+            !memo
+                .run_inspection(&invocation("one"), ContentId::of(b"other loader"), || true)?
+                .1
+        );
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires Linux ptrace, GCC and its ELF loader"]

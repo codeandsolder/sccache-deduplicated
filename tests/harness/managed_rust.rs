@@ -58,7 +58,7 @@ fn distribution() -> Result<BTreeMap<String, Vec<u8>>> {
 /// fixture inside a private mount namespace so the host's /run and other
 /// test processes are never modified. The test binary and application are
 /// reused directly unless they live on a private FUSE mount.
-fn isolated_root_fixture() -> Result<()> {
+fn isolated_root_fixture(case: &str) -> Result<()> {
     let directory = tempfile::Builder::new()
         .prefix("managed-rust-test-")
         .tempdir_in("/tmp")?;
@@ -74,11 +74,20 @@ fn isolated_root_fixture() -> Result<()> {
     let test = expose(&std::env::current_exe()?, "test")?;
     let subject = expose(executable::sccache(), "sccache")?;
     let status = Command::new("sudo")
-        .args(["-n", "unshare", "--mount", "--propagation", "private", "sh", "-ec"])
-        .arg("mount -t tmpfs -o mode=0755 tmpfs /run; mkdir /run/sccache-shared; umask 0027; mkdir /run/sccache-shared/toolchains; touch /run/sccache-shared/managed-rust-test; umask 022; mkdir -m 0755 /run/sccache-managed-ci-bin; install -o root -g root -m 0755 \"$1\" /run/sccache-managed-ci-bin/sccache; export NEXTEST_BIN_EXE_sccache=/run/sccache-managed-ci-bin/sccache; exec \"$2\" --exact managed_rust::native_managed_release_acquisition_and_offline_reuse --ignored --nocapture")
+        .args([
+            "-n",
+            "unshare",
+            "--mount",
+            "--propagation",
+            "private",
+            "sh",
+            "-ec",
+        ])
+        .arg(include_str!("private-managed-release.sh"))
         .arg("fixture")
         .arg(subject)
         .arg(test)
+        .arg(case)
         .status()?;
     ensure!(
         status.success(),
@@ -188,7 +197,9 @@ fn generate_lockfile(
 #[ignore = "requires Linux FUSE, sudo and an isolated mount namespace"]
 fn native_managed_release_acquisition_and_offline_reuse() -> Result<()> {
     if !rustix::process::geteuid().is_root() || !Path::new(PRIVATE_MARKER).is_file() {
-        return isolated_root_fixture();
+        return isolated_root_fixture(
+            "managed_rust::native_managed_release_acquisition_and_offline_reuse",
+        );
     }
     let temporary = tempfile::Builder::new()
         .prefix("native-managed-release-")
@@ -270,6 +281,98 @@ fn native_managed_release_acquisition_and_offline_reuse() -> Result<()> {
     );
     assert_eq!(fs::read(lock)?, expected);
     assert_eq!(service.stats()?.compile_requests, 0);
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+#[test]
+#[ignore = "one-time official pinned Rust release + private hosted Linux FUSE/root namespace"]
+fn pinned_cargo_inspection_saturation_benchmark() -> Result<()> {
+    const CASE: &str = "managed_rust::pinned_cargo_inspection_saturation_benchmark";
+    if !rustix::process::geteuid().is_root() || !Path::new(PRIVATE_MARKER).is_file() {
+        return isolated_root_fixture(CASE);
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("native-inspection-")
+        .tempdir_in("/run")?;
+    let root = temp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
+    let uid: u32 = std::env::var("SUDO_UID")?.parse()?;
+    let gid: u32 = std::env::var("SUDO_GID")?.parse()?;
+    ensure!(uid != 0, "the inspector must be an unprivileged peer");
+    let fleet = Fleet::start(
+        root,
+        BTreeMap::from([(
+            "rust".into(),
+            super::server::PackageUpstream {
+                origin: "https://static.rust-lang.org/".parse()?,
+                timeout_secs: 90,
+            },
+        )]),
+    )?;
+    let mut service = LocalService::start_with_origin(
+        root,
+        &fleet,
+        None,
+        super::CompilerAliases::default(),
+        None,
+        super::ConnectionLimits::default(),
+        |node| {
+            node.submission.config.shared_daemon = Some(sccache::config::SharedDaemonConfig {
+                socket_gid: gid,
+                allowed_uids: [0, uid].into_iter().collect(),
+                max_executors: Some(std::num::NonZeroUsize::MIN),
+                max_preparations: Some(std::num::NonZeroUsize::MIN),
+            });
+            node.worker.native_worker.package_import = Some(package_limits(true));
+        },
+    )?;
+    let project = root.join("project");
+    fs::create_dir(&project)?;
+    std::os::unix::fs::chown(&project, Some(uid), Some(gid))?;
+    for (name, body) in [
+        (
+            "observer",
+            include_bytes!("cargo-facts-observer.sh").as_slice(),
+        ),
+        ("check", include_bytes!("check-cargo-facts.sh").as_slice()),
+    ] {
+        let path = project.join(name);
+        fs::write(&path, body)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    }
+    let output = service
+        .command("/bin/bash")
+        .current_dir(root)
+        .env("HOME", &project)
+        .args(["-c", include_str!("observe-cargo-facts.sh"), "observe"])
+        .arg(&project)
+        .arg(uid.to_string())
+        .arg(gid.to_string())
+        .arg(executable::sccache())
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "saturated Cargo facts: {}\n{}\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        fs::read_to_string(root.join("node.log"))
+            .unwrap_or_default()
+            .lines()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        fs::read_to_string(root.join("server.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("rejected:") || line.contains("failed:"))
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    eprintln!("{}", String::from_utf8_lossy(&output.stdout));
     service.stop()?;
     fleet.finish()?;
     Ok(())

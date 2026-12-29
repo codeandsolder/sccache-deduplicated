@@ -3140,7 +3140,25 @@ impl NativeLinkPolicy<'_> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(super) fn closed_planner_query(arguments: &[OsString], targets: &BTreeSet<String>) -> bool {
-    let mut print = None;
+    closed_query(arguments, |target| targets.contains(target), None)
+}
+
+/// The inspection caller supplies the real, ordered multi-print invocation.
+/// This grammar selects read-only work, never reconstructs output/argv.
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) fn closed_query(
+    arguments: &[OsString],
+    target_admitted: impl Fn(&str) -> bool,
+    external_targets: Option<bool>,
+) -> bool {
+    let inspection = external_targets.is_some();
+    let mut print = false;
+    let mut stdin = false;
     for argument in ArgsIter::new(arguments.iter().cloned(), ARGS).with_double_dashes() {
         let Ok(argument) = argument else {
             return false;
@@ -3148,14 +3166,17 @@ pub(super) fn closed_planner_query(arguments: &[OsString], targets: &BTreeSet<St
         let flag = argument.flag_str();
         match argument.get_data() {
             Some(NotCompilation(value)) if flag == Some("--print") => {
-                if print.replace(value.clone()).is_some()
-                    || !matches!(value.to_str(), Some("cfg" | "file-names"))
-                {
-                    return false;
+                match value.to_str() {
+                    Some("cfg" | "file-names") if inspection || !print => {}
+                    Some("sysroot" | "split-debuginfo" | "crate-name") if inspection => {}
+                    _ => return false,
                 }
+                print = true;
             }
-            Some(Target(ArgTarget::Name(target))) if targets.contains(target) => {}
-            Some(Stdin | CrateName(_) | CrateType(_)) => {}
+            Some(Target(ArgTarget::Name(target))) if target_admitted(target) => {}
+            Some(Target(ArgTarget::Path(_))) if external_targets == Some(true) => {}
+            Some(Stdin) if !inspection || !stdin => stdin = true,
+            Some(CrateName(_) | CrateType(_)) => {}
             Some(PassThrough(_))
                 if matches!(
                     flag,
@@ -3193,7 +3214,7 @@ pub(super) fn closed_planner_query(arguments: &[OsString], targets: &BTreeSet<St
             _ => return false,
         }
     }
-    print.is_some()
+    print && (!inspection || stdin)
 }
 
 #[cfg(all(

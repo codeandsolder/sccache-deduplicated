@@ -91,6 +91,10 @@ pub(super) fn inspect(
     import: Option<&Path>,
 ) -> Result<i32> {
     let status = inspection_command(args, installation, import)?
+        .env(
+            crate::compiler::CARGO_INSPECTION_ROOT,
+            installation.canonicalize()?,
+        )
         .status()
         .context("run pinned Cargo inspection")?;
     Ok(status
