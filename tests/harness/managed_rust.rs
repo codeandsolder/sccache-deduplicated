@@ -343,11 +343,12 @@ fn pinned_cargo_inspection_saturation_benchmark() -> Result<()> {
     }
     let output = service
         .command("/bin/bash")
-        .current_dir(&project)
-        .uid(uid)
-        .gid(gid)
+        .current_dir(root)
         .env("HOME", &project)
-        .arg(project.join("check"))
+        .args(["-c", include_str!("observe-cargo-facts.sh"), "observe"])
+        .arg(&project)
+        .arg(uid.to_string())
+        .arg(gid.to_string())
         .arg(executable::sccache())
         .output()?;
     ensure!(

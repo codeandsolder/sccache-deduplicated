@@ -77,8 +77,10 @@ holder=$!
 cleanup() { exec 8>&-; wait "$holder" || :; }
 trap cleanup EXIT
 ready() {
-  "$FACT_SUBJECT" --active-compiles | jq -e --argjson pid "$holder" \
-    'any(.[]; .client_pid == $pid and .phase == "compiler_query" and .compiler_children == 1)' >/dev/null
+  local observation
+  kill -0 "$holder" || return 1
+  printf '%s\n' "$holder" >&3
+  IFS= read -r -t 5 observation <&4 && [[ "$observation" == yes ]]
 }
 for (( i=0; i<150; i++ )); do if ready; then break; fi; kill -0 "$holder"; sleep .1; done
 ready
