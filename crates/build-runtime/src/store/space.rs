@@ -777,16 +777,9 @@ impl NativeStore {
         mut observe_eviction: impl FnMut(EvictionObservation),
     ) -> Result<SpaceReport> {
         let targets = ReclaimTargets::new(self, policy, incoming)?;
-        let mut timing = SpaceMaintenanceTiming::default();
-        let mut collection_passes = 0;
-        let mut collect = || {
-            collection_passes += 1;
-            timed(&mut timing.garbage_collection, || {
-                self.collect_garbage(policy.gc_batch)
-            })
-        };
-        let mut collected = collect()?;
-        let mut progress = collected.blobs != 0;
+        let mut pass = ReclaimPass::default();
+        pass.collect(self, policy.gc_batch)?;
+        pass.progress = pass.collected.blobs != 0;
         let mut observe = |check_queue: bool| -> Result<_> {
             let (available, charges) = space()?;
             let read = self.inner.db.begin_read()?;
@@ -807,27 +800,23 @@ impl NativeStore {
             ))
         };
         let (mut free, mut resident, mut charges, _) = observe(false)?;
-        let mut evicted_roots = 0;
-        let mut evicted_groups = 0;
-        let mut plan_invalidated = false;
-        let mut reclamation = None;
         #[cfg(target_os = "linux")]
         if targets.needs_reclaim(self, free, resident, charges)? {
-            timed(&mut timing.planning, || self.drop_idle_views(None))?;
+            timed(&mut pass.timing.planning, || self.drop_idle_views(None))?;
             let previous_free = free;
             (free, resident, charges, _) = observe(false)?;
-            progress |= free > previous_free;
+            pass.progress |= free > previous_free;
         }
         let deficit = targets.reclaim_deficit(self, free, resident, charges)?;
         if deficit != 0 {
-            let plan = timed(&mut timing.planning, || {
+            let plan = timed(&mut pass.timing.planning, || {
                 self.plan_evictions_for(policy.max_evictions_per_pass, deficit)
             })?;
-            reclamation = Some(plan.report);
+            pass.reclamation = Some(plan.report);
             let previous_free = free;
             let mut queue_after_gc;
             (free, resident, charges, queue_after_gc) = observe(true)?;
-            progress |= free > previous_free;
+            pass.progress |= free > previous_free;
             let mut deficit = targets.reclaim_deficit(self, free, resident, charges)?;
             let mut start = 0;
             let mut uncollected = false;
@@ -835,22 +824,22 @@ impl NativeStore {
                 if deficit == 0 {
                     break;
                 }
-                let observations = timed(&mut timing.retirement, || {
+                let observations = timed(&mut pass.timing.retirement, || {
                     self.evict_batch(&plan.targets[start..end])
                 })?;
                 if observations.is_empty() {
                     // A concurrent lease may have blocked an earlier group.
                     // Later selections can depend on that group, so replan.
-                    plan_invalidated = true;
+                    pass.plan_invalidated = true;
                     break;
                 }
                 start = end;
-                evicted_roots += observations.len();
-                evicted_groups += 1;
+                pass.evicted_roots += observations.len();
+                pass.evicted_groups += 1;
                 for event in observations {
                     observe_eviction(event);
                 }
-                progress = true;
+                pass.progress = true;
                 uncollected = true;
                 if end == plan.targets.len() {
                     break;
@@ -866,7 +855,7 @@ impl NativeStore {
                     policy.gc_batch,
                     targets.collection_threshold(free, resident, charges, deficit),
                 ) {
-                    collected.merge(collect()?);
+                    pass.collect(self, policy.gc_batch)?;
                     uncollected = false;
                     (free, resident, charges, queue_after_gc) = observe(true)?;
                     deficit = targets.reclaim_deficit(self, free, resident, charges)?;
@@ -874,23 +863,66 @@ impl NativeStore {
             }
             if uncollected {
                 // A later pin can invalidate the plan after earlier commits.
-                collected.merge(collect()?);
+                pass.collect(self, policy.gc_batch)?;
                 (free, resident, charges, _) = observe(false)?;
             }
         }
+        pass.report(&targets, free, resident, charges)
+    }
+
+    #[cfg(test)]
+    fn eviction_candidates(&self, limit: usize) -> Result<Vec<EvictionTarget>> {
+        Ok(self.plan_evictions(limit)?.targets)
+    }
+}
+
+#[derive(Default)]
+struct ReclaimPass {
+    timing: SpaceMaintenanceTiming,
+    collection_passes: usize,
+    collected: super::GarbageCollected,
+    progress: bool,
+    evicted_roots: usize,
+    evicted_groups: usize,
+    plan_invalidated: bool,
+    reclamation: Option<ReclamationPlan>,
+}
+
+impl ReclaimPass {
+    fn collect(&mut self, store: &NativeStore, batch: usize) -> Result<()> {
+        self.collection_passes += 1;
+        self.collected
+            .merge(timed(&mut self.timing.garbage_collection, || {
+                store.collect_garbage(batch)
+            })?);
+        Ok(())
+    }
+
+    fn report(
+        self,
+        targets: &ReclaimTargets,
+        free: u64,
+        resident: u64,
+        charges: SpaceCharges,
+    ) -> Result<SpaceReport> {
         let net_available = free.saturating_sub(charges.forecast);
         let projected_resident = resident.saturating_add(charges.admitted);
         let physical_deficit = targets.available.saturating_sub(net_available);
         let resident_deficit = projected_resident.saturating_sub(targets.resident);
         let target_satisfied = physical_deficit == 0 && resident_deficit == 0;
-        let next_pass_after = if progress {
+        let next_pass_after = if self.progress {
             pressure_delay(
                 physical_deficit,
-                targets.available.saturating_sub(policy.min_available_bytes),
+                targets
+                    .available
+                    .saturating_sub(targets.policy.min_available_bytes),
             )
             .min(pressure_delay(
                 resident_deficit,
-                policy.resident_limit().saturating_sub(targets.resident),
+                targets
+                    .policy
+                    .resident_limit()
+                    .saturating_sub(targets.resident),
             ))
         } else {
             IDLE_MAINTENANCE
@@ -901,29 +933,24 @@ impl NativeStore {
             forecast_bytes: charges.forecast,
             staged_bytes: charges.staged,
             resident_bytes: resident,
-            evicted_roots,
-            evicted_groups,
-            plan_invalidated,
-            timing,
-            reclamation,
+            evicted_roots: self.evicted_roots,
+            evicted_groups: self.evicted_groups,
+            plan_invalidated: self.plan_invalidated,
+            timing: self.timing,
+            reclamation: self.reclamation,
             compacted_retention_roots: 0,
-            collected_blobs: collected.blobs,
-            collection_passes,
-            collected_logical_bytes: collected.logical_bytes,
-            collected_allocated_bytes: collected.allocated_bytes,
-            collected_demand_allocated_bytes: collected.demand_allocated_bytes,
+            collected_blobs: self.collected.blobs,
+            collection_passes: self.collection_passes,
+            collected_logical_bytes: self.collected.logical_bytes,
+            collected_allocated_bytes: self.collected.allocated_bytes,
+            collected_demand_allocated_bytes: self.collected.demand_allocated_bytes,
             eviction_regret: None,
-            collection_failures: u64::try_from(collected.failed.len())?,
-            minimum_satisfied: net_available >= policy.min_available_bytes
-                && projected_resident <= policy.resident_limit(),
+            collection_failures: u64::try_from(self.collected.failed.len())?,
+            minimum_satisfied: net_available >= targets.policy.min_available_bytes
+                && projected_resident <= targets.policy.resident_limit(),
             target_satisfied,
             next_pass_after,
         })
-    }
-
-    #[cfg(test)]
-    fn eviction_candidates(&self, limit: usize) -> Result<Vec<EvictionTarget>> {
-        Ok(self.plan_evictions(limit)?.targets)
     }
 }
 

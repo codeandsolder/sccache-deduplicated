@@ -54,6 +54,60 @@ fn fingerprint(schema: &str) -> ActionFingerprint {
     }
 }
 
+async fn publish_waiting_output(
+    store: &NativeStore,
+    fp: &ActionFingerprint,
+) -> Result<(SpaceReport, u64, Duration)> {
+    let result = payload(b"incoming", 112 * 1024)?;
+    let SealedOutput {
+        blob,
+        manifest,
+        mut existing,
+        mut staged,
+    } = SealedOutput::new(store, &result)?;
+    let needed = staged[0].allocated_bytes();
+    assert!(
+        matches!(store.admit_verified_group(&mut existing, &mut staged), Err(e) if e.is::<StageSpaceExhausted>())
+    );
+    let start = Instant::now();
+    let report = store.maintain_space()?.context("expected maintenance")?;
+    let (existing, staged) = store
+        .admit_verified_group_until(existing, staged, start + Duration::from_secs(30), || Ok(()))
+        .await?;
+    let lease = store.publish_pinned(fp, &manifest, staged, crate::ActionMode::Reuse)?;
+    let elapsed = start.elapsed();
+    let mut bytes = String::new();
+    lease.open_blob(blob.id)?.read_to_string(&mut bytes)?;
+    assert_eq!(bytes, result);
+    drop(lease);
+    drop(existing);
+    Ok((report, needed, elapsed))
+}
+
+fn check_readmission(
+    store: &NativeStore,
+    fp: &ActionFingerprint,
+    victim: &str,
+    batch: usize,
+) -> Result<()> {
+    let before = store.eviction_regret()?;
+    assert_eq!(before.readmitted_blobs, 0);
+    assert!(
+        store
+            .open_available_physical(BlobRef {
+                id: ContentId::of(victim.as_bytes()),
+                size: victim.len() as u64
+            })?
+            .is_none()
+    );
+    assert!(matches!(store.evict(fp.key()?)?, Eviction::Removed { .. }));
+    store.collect_garbage(batch)?;
+    let key = publish(store, victim)?;
+    assert!(store.lookup(key)?.is_some());
+    assert_eq!(store.eviction_regret()?.readmitted_blobs, 1);
+    Ok(())
+}
+
 async fn pressure_publication(protect_large: bool) -> Result<SpaceReport> {
     let dir = crate::store::immediate_allocation_tempdir()?;
     let mut limits = policy();
@@ -104,30 +158,8 @@ async fn pressure_publication(protect_large: bool) -> Result<SpaceReport> {
             .record_regeneration(Duration::from_secs(60))?;
     }
 
-    let result = payload(b"incoming", 112 * 1024)?;
-    let SealedOutput {
-        blob,
-        manifest,
-        mut existing,
-        mut staged,
-    } = SealedOutput::new(&store, &result)?;
     let fp = fingerprint("pressure");
-    let needed = staged[0].allocated_bytes();
-    assert!(
-        matches!(store.admit_verified_group(&mut existing, &mut staged), Err(e) if e.is::<StageSpaceExhausted>())
-    );
-    let start = Instant::now();
-    let report = store.maintain_space()?.context("expected maintenance")?;
-    let (existing, staged) = store
-        .admit_verified_group_until(existing, staged, start + Duration::from_secs(30), || Ok(()))
-        .await?;
-    let lease = store.publish_pinned(&fp, &manifest, staged, crate::ActionMode::Reuse)?;
-    let elapsed = start.elapsed();
-    let mut bytes = String::new();
-    lease.open_blob(blob.id)?.read_to_string(&mut bytes)?;
-    assert_eq!(bytes, result);
-    drop(lease);
-    drop(existing);
+    let (report, needed, elapsed) = publish_waiting_output(&store, &fp).await?;
     let plan = report.reclamation.context("expected pressure plan")?;
     assert_eq!(
         plan.predicted_allocated_bytes,
@@ -164,21 +196,7 @@ async fn pressure_publication(protect_large: bool) -> Result<SpaceReport> {
         assert!(store.lookup(large_key)?.is_none());
         &large
     };
-    let before = store.eviction_regret()?;
-    assert_eq!(before.readmitted_blobs, 0);
-    assert!(
-        store
-            .open_available_physical(BlobRef {
-                id: ContentId::of(victim.as_bytes()),
-                size: victim.len() as u64
-            })?
-            .is_none()
-    );
-    assert!(matches!(store.evict(fp.key()?)?, Eviction::Removed { .. }));
-    store.collect_garbage(limits.gc_batch)?;
-    let key = publish(&store, victim)?;
-    assert!(store.lookup(key)?.is_some());
-    assert_eq!(store.eviction_regret()?.readmitted_blobs, 1);
+    check_readmission(&store, &fp, victim, limits.gc_batch)?;
     eprintln!(
         "pressure protect_large={protect_large} needed={needed} cap={cap} pinned={} predicted={} collected={} roots={} groups={} gc_passes={} planning={:?} retirement={:?} gc={:?} publication={elapsed:?} readmitted=1",
         plan.pinned_allocated_bytes,
