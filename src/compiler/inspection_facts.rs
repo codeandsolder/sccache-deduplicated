@@ -12,6 +12,8 @@ use crate::{
 use anyhow::{Context as _, Result, ensure};
 use std::{ffi::OsStr, os::unix::process::ExitStatusExt as _, path::Path};
 
+mod closure;
+
 fn selected(request: &Compile) -> Option<&Path> {
     let mut hints = request
         .env_vars
@@ -157,7 +159,13 @@ pub fn answer(request: &Compile, memo: &ProbeMemo) -> Result<CompileFinished> {
         input,
     )
     .capture_only(route == Route::CallerDependent);
-    let (output, hit) = memo.run_sync_observed(&invocation)?;
+    let (output, hit) = if route == Route::Facts
+        && let Some(identity) = closure::Identity::select(request, &root)
+    {
+        memo.run_inspection(&invocation, identity.id, || identity.current())?
+    } else {
+        memo.run_sync_observed(&invocation)?
+    };
     debug!(
         "pinned Cargo compiler fact {}: {}",
         if verbose(request) { "version" } else { "print" },

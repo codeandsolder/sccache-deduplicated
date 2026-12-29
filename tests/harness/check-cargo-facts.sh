@@ -10,7 +10,7 @@ case "$SCCACHE_SERVER_UDS" in /run/native-inspection-*/client.sock) ;; *) exit 7
 # must exercise the actual shared public daemon's credential-isolated route.
 printf '%s\n' 'client_side_mode = false' > "$PWD/shared-client.toml"
 export SCCACHE_CONF="$PWD/shared-client.toml"
-export LC_ALL=C SCCACHE_LOG=error
+export LC_ALL=C.UTF-8 SCCACHE_LOG=error
 export FACT_SUBJECT=$1
 export FACT_CAPTURE="$PWD/evidence"
 export CARGO_HOME="$PWD/home"
@@ -108,6 +108,14 @@ version_out=$(grep -alF 'LLVM version:' "$FACT_CAPTURE"/cold-meta/*/out)
 cmp "$FACT_CAPTURE/admitted-vV" "$version_out"
 grep -aFl -- '--print=file-names' "$FACT_CAPTURE"/cold-meta/*/argv
 grep -aFl 'target_arch="' "$FACT_CAPTURE"/cold-meta/*/out
+for lane in base-meta cold-meta warm-meta base-tree cold-tree warm-tree; do
+  printf '%s start=%s stop=%s\n' "$lane" "$(cat "$FACT_CAPTURE/$lane/start")" "$(cat "$FACT_CAPTURE/$lane/end")"
+  for dir in "$FACT_CAPTURE/$lane"/*/; do
+    test -d "$dir" || break
+    printf 'probe %s argv=%s env=%s inode=%s ns=%s\n' "$lane" "$(basename "$dir")" "$(cat "$dir/env.sha")" "$(cat "$dir/release-inode")" "$(cat "$dir/namespace")"
+  done
+  cat "$FACT_CAPTURE/$lane/memo"
+done
 for q in "$FACT_CAPTURE"/cold-meta/*/; do
   printf 'cold query'
   while IFS= read -r -d '' item; do printf ' %q' "$item"; done < "$q/argv"
@@ -124,7 +132,4 @@ exec 8>&-
 wait "$holder"
 test -s "$FACT_CAPTURE/held.i"
 trap - EXIT
-for lane in base-meta cold-meta warm-meta base-tree cold-tree warm-tree; do
-  printf '%s start=%s stop=%s\n' "$lane" "$(cat "$FACT_CAPTURE/$lane/start")" "$(cat "$FACT_CAPTURE/$lane/end")"
-done
 echo "Pinned Cargo Dec24: exact metadata, tree, vV, print streams and noninterference passed cold and warm with the sole ordinary executor held."

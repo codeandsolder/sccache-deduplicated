@@ -610,6 +610,33 @@ impl ProbeMemo {
         Ok(output)
     }
 
+    /// One actual compiler observation on cold. Retain only successful clean
+    /// output under the authenticated caller scope, complete command (including
+    /// cwd, stdin, env and logical sysroot) and positively identified runtime.
+    pub(super) fn run_inspection(
+        &self,
+        invocation: &Invocation,
+        identity: ContentId,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(Output, bool)> {
+        let key = sccache_binary_codec::encoding().digest(
+            b"authenticated-cargo-inspection-complete-output-v1",
+            &(identity, invocation.key().0),
+        )?;
+        let (output, hit) = self.memo_immutable_value(
+            key,
+            false,
+            || {
+                super::preparation::with_discovery_control(|control| {
+                    let (output, _) = invocation.execute(DiscoveryMode::CaptureOnly, control)?;
+                    Ok(CapturedOutput::new(&output))
+                })
+            },
+            |out| out.status == 0 && out.stderr.is_empty() && current(),
+        )?;
+        Ok((output.output(), hit))
+    }
+
     /// Synthetic queries depend on the identified compiler, explicit query
     /// operands and stable host capabilities, not the crate's filesystem.
     /// The supervisor memo is host-local and is reset when it restarts.
@@ -896,6 +923,44 @@ mod tests {
     use super::*;
     use anyhow::Result;
     use std::time::Duration;
+
+    #[test]
+    fn inspection_fact_retention_requires_same_closure_and_clean_terminal_output() -> Result<()> {
+        let cwd = tempfile::tempdir()?;
+        let memo = ProbeMemo::default();
+        let invocation = |text: &str| {
+            Invocation::new(
+                Path::new("/usr/bin/printf"),
+                cwd.path(),
+                &[],
+                vec!["%s".into(), text.into()],
+                None,
+            )
+        };
+        let id = ContentId::of(b"first loader");
+        let bad = Invocation::new(
+            Path::new("/usr/bin/printf"),
+            cwd.path(),
+            &[],
+            vec!["%".into()],
+            None,
+        );
+        for _ in 0..2 {
+            let (out, hit) = memo.run_inspection(&bad, id, || true)?;
+            assert!(!hit && !out.status.success() && !out.stderr.is_empty());
+        }
+        let (first, hit) = memo.run_inspection(&invocation("one"), id, || false)?;
+        assert!(!hit && first.stdout == b"one");
+        assert!(!memo.run_inspection(&invocation("one"), id, || true)?.1);
+        assert!(memo.run_inspection(&invocation("one"), id, || true)?.1);
+        assert!(!memo.run_inspection(&invocation("two"), id, || true)?.1);
+        assert!(
+            !memo
+                .run_inspection(&invocation("one"), ContentId::of(b"other loader"), || true)?
+                .1
+        );
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires Linux ptrace, GCC and its ELF loader"]
