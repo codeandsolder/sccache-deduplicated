@@ -4,10 +4,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{FileExt as _, MetadataExt, PermissionsExt, symlink},
-    },
+    os::unix::{ffi::OsStrExt, fs::FileExt as _},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, SystemTime},
@@ -20,8 +17,10 @@ use fuser::{
     ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyOpen, ReplyStatx,
     Request, StatxMask,
 };
-use rustix::fs::{AtFlags, CWD, Timestamps, utimensat};
-use rustix::time::Timespec;
+#[cfg(test)]
+use rustix::fs::{AtFlags, CWD};
+#[cfg(test)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use tempfile::TempDir;
 
 use super::{TreeLease, materialize::OverlayFiles};
@@ -872,8 +871,20 @@ impl MountedTree {
         if self.writable.contains_key(relative) {
             return Ok(());
         }
-        let source = self.root().join(relative);
-        ensure!(source.is_dir(), "writable mount source is not a directory");
+        let lease = self.target_lease();
+        let anchor = if relative.as_os_str().is_empty() {
+            None
+        } else {
+            let anchor = TreePath::new(relative.as_os_str().as_bytes().to_vec())?;
+            ensure!(
+                matches!(
+                    lease.manifest().entries.get(&anchor),
+                    Some(TreeEntry::Directory(_))
+                ),
+                "writable mount source is not a directory"
+            );
+            Some(anchor)
+        };
 
         let regions = self
             .writable
@@ -882,11 +893,6 @@ impl MountedTree {
             .chain(std::iter::once(relative.to_owned()))
             .collect::<Vec<_>>();
         if self.private_tree.is_none() && self.crosses_hardlink_boundary(&regions) {
-            let lease = Arc::clone(
-                self.overlays
-                    .as_ref()
-                    .map_or_else(|| self.view.lease(), OverlayFiles::lease),
-            );
             let parent = self.mutable_directory()?.to_owned();
             let mut private = lease.materialize(&parent, check)?;
             for existing in self.writable.keys() {
@@ -914,8 +920,13 @@ impl MountedTree {
         // Track partial scratch trees too, so failures cannot leave mode-000
         // directories behind after cleanup.
         self.scratch_directories.push(scratch.clone());
-        let mut links = BTreeMap::new();
-        copy_directory(&source, &scratch, &mut links, check)?;
+        let stats = lease.materialize_writable_subtree(anchor.as_ref(), &scratch, check)?;
+        log::debug!(
+            "native writable region used {} block clones, {} copied files and {} copied bytes",
+            stats.cloned_files,
+            stats.copied_files,
+            stats.copied_bytes,
+        );
         self.writable.insert(relative.to_owned(), scratch);
         Ok(())
     }
@@ -940,73 +951,6 @@ impl Drop for MountedTree {
             crate::tree_fs::restore_mutable_directories(path);
         }
     }
-}
-
-fn copy_directory(
-    src: &Path,
-    dst: &Path,
-    links: &mut BTreeMap<(u64, u64), PathBuf>,
-    check: &mut crate::Checkpoint<'_>,
-) -> Result<()> {
-    check()?;
-    fs::create_dir(dst)?;
-    let src_meta = fs::symlink_metadata(src)?;
-    for entry in fs::read_dir(src)? {
-        check()?;
-        let entry = entry?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        let meta = fs::symlink_metadata(&src_path)?;
-        if meta.is_dir() {
-            copy_directory(&src_path, &dst_path, links, check)?;
-            continue;
-        }
-        let identity = (meta.dev(), meta.ino());
-        if let Some(previous) = links.get(&identity) {
-            fs::hard_link(previous, &dst_path)?;
-            continue;
-        }
-        if meta.is_symlink() {
-            symlink(fs::read_link(&src_path)?, &dst_path)?;
-            copy_time(&dst_path, &meta)?;
-        } else if meta.is_file() {
-            // A verified, zero-length regular input has no bytes to copy.
-            // In particular, directory-membership inodes may be mode 000.
-            let mut target = File::create(&dst_path)?;
-            if meta.len() != 0 {
-                let source = File::open(&src_path)?;
-                io::copy(
-                    &mut crate::checkpoint::CheckedReader::new(source, check),
-                    &mut target,
-                )?;
-            }
-            fs::set_permissions(&dst_path, fs::Permissions::from_mode(meta.mode() & 0o777))?;
-            copy_time(&dst_path, &meta)?;
-        } else {
-            anyhow::bail!("unsupported entry in writable overlay");
-        }
-        links.insert(identity, dst_path);
-    }
-    fs::set_permissions(dst, fs::Permissions::from_mode(src_meta.mode() & 0o777))?;
-    copy_time(dst, &src_meta)?;
-    Ok(())
-}
-
-fn copy_time(path: &Path, meta: &fs::Metadata) -> Result<()> {
-    let time = Timespec {
-        tv_sec: meta.mtime(),
-        tv_nsec: meta.mtime_nsec(),
-    };
-    utimensat(
-        CWD,
-        path,
-        &Timestamps {
-            last_access: time,
-            last_modification: time,
-        },
-        AtFlags::SYMLINK_NOFOLLOW,
-    )?;
-    Ok(())
 }
 
 /// A live, explicitly provisioned installation generation. Keep the root
@@ -1841,13 +1785,27 @@ mod tests {
     #[test]
     fn writable_copy_preserves_unreadable_empty_directory_members() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let source = temp.path().join("src");
-        let target = temp.path().join("dst");
-        fs::create_dir(&source)?;
-        let member = source.join("members-only");
-        fs::write(&member, [])?;
-        fs::set_permissions(&member, fs::Permissions::from_mode(0o000))?;
-        copy_directory(&source, &target, &mut BTreeMap::new(), &mut || Ok(()))?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let empty = store.stage(&[][..])?;
+        let lease = store.publish_tree_pinned(
+            &TreeManifest {
+                root: TreeMetadata::COMPILER_DIRECTORY,
+                entries: BTreeMap::from([(
+                    TreePath::new(b"members-only".to_vec())?,
+                    TreeEntry::File {
+                        blob: empty.reference(),
+                        metadata: TreeMetadata {
+                            mode: 0,
+                            modified: TreeTimestamp::COMPILER,
+                        },
+                    },
+                )]),
+            },
+            vec![empty],
+        )?;
+        let mut mounted = lease.mount_readonly(temp.path())?;
+        mounted.mark_writable(Path::new(""), &mut || Ok(()))?;
+        let target = mounted.writable_path(Path::new(""))?;
         let metadata = fs::symlink_metadata(target.join("members-only"))?;
         assert!(metadata.is_file());
         assert_eq!(metadata.len(), 0);

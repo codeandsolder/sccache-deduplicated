@@ -2104,7 +2104,7 @@ impl NativeStore {
         self.resident.recipe(self, root, inputs, check)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn mount_tree_protected(
         &self,
         max_overlays: usize,
@@ -2112,6 +2112,27 @@ impl NativeStore {
         parent: &Path,
         protected: &[PathBuf],
         check: &mut crate::Checkpoint<'_>,
+    ) -> Result<trees::MountedTree> {
+        self.mount_tree_protected_observed(
+            max_overlays,
+            lease,
+            parent,
+            protected,
+            (check, &mut |_| {}),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mount_tree_protected_observed(
+        &self,
+        max_overlays: usize,
+        lease: impl Into<Arc<trees::TreeLease>>,
+        parent: &Path,
+        protected: &[PathBuf],
+        observation: (
+            &mut crate::Checkpoint<'_>,
+            &mut dyn FnMut(crate::ExecutionPhase),
+        ),
     ) -> Result<trees::MountedTree> {
         let lease = lease.into();
         ensure!(
@@ -2124,7 +2145,7 @@ impl NativeStore {
             &self.inner.root.join("mounts"),
             parent,
             protected,
-            check,
+            observation,
         )
     }
 

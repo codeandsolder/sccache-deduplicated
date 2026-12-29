@@ -574,7 +574,14 @@ header=$(/usr/bin/stat -c %d /src/header-000)
 test -n "$source" && test "$source" = "$header""#
         .to_vec();
     let inputs = acquire_execution_inputs(spec, store)?;
-    let build = PreparedBuild::prepare(spec, store, &policy.scratch, &inputs, &mut || Ok(()))?;
+    let build = PreparedBuild::prepare(
+        spec,
+        store,
+        &policy.scratch,
+        &inputs,
+        &mut || Ok(()),
+        &mut |_| {},
+    )?;
     let result = run_child(
         &build.plan,
         Stdio::null(),
@@ -1421,23 +1428,50 @@ fn resident_execution_isolates_concurrent_writable_state() -> Result<()> {
             let handles = (0..8).map(|index| {
                 let (store, policy, inputs, barrier) = (&store, &policy, &inputs, &barrier);
                 let mut spec = spec.clone();
-                scope.spawn(move || -> Result<()> {
+                scope.spawn(move || -> Result<Vec<ExecutionPhase>> {
                     let script = format!("test ! -e /tmp/marker && test ! -e /out/nested/object || exit 9; printf '{index}' > /tmp/marker; printf '{index}' > /out/nested/object");
                     spec.command.arguments[1] = script.into_bytes();
                     barrier.wait();
                     let mut phases = Vec::new();
                     let captured = execute(&spec, store, policy, inputs, None, || Ok(()), ExecutionObserver { phase: |phase| phases.push(phase), early: None })?;
-                    assert_eq!(phases, [ExecutionPhase::Preparation, ExecutionPhase::Process, ExecutionPhase::Capture]);
+                    assert_eq!(phases.iter().copied().filter(|phase| !matches!(phase, ExecutionPhase::PreparationDetail { .. })).collect::<Vec<_>>(), [ExecutionPhase::Preparation, ExecutionPhase::Process, ExecutionPhase::Capture]);
+                    assert!(phases.iter().any(|phase| matches!(phase, ExecutionPhase::PreparationDetail { name: "sandbox_view_wait", tree: Some(_) })));
+                    assert!(phases.iter().any(|phase| matches!(phase, ExecutionPhase::PreparationDetail { name: "sandbox_view_construct" | "sandbox_view_reuse", tree: Some(_) })));
                     let result = captured.successful_result().context("isolated job failed")?;
                     let mut output = Vec::new();
                     captured.open_blob(result.outputs["object"].test_file_blob().id)?.read_to_end(&mut output)?;
                     assert_eq!(output, index.to_string().as_bytes());
-                    Ok(())
+                    Ok(phases)
                 })
             }).collect::<Vec<_>>();
+            let mut constructions = 0;
+            let mut reuses = 0;
             for handle in handles {
-                handle.join().expect("execution worker")?;
+                for phase in handle.join().expect("execution worker")? {
+                    match phase {
+                        ExecutionPhase::PreparationDetail {
+                            name: "sandbox_view_construct",
+                            tree,
+                        } => {
+                            assert_eq!(tree, Some(id));
+                            constructions += 1;
+                        }
+                        ExecutionPhase::PreparationDetail {
+                            name: "sandbox_view_reuse",
+                            tree,
+                        } => {
+                            assert_eq!(tree, Some(id));
+                            reuses += 1;
+                        }
+                        _ => {}
+                    }
+                }
             }
+            assert_eq!(
+                constructions, 1,
+                "one immutable view construction for distinct actions"
+            );
+            assert_eq!(reuses, 7, "the other actions reuse its exact input view");
             Ok(())
         })?;
     }
