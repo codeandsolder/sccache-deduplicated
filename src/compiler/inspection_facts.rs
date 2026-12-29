@@ -46,7 +46,7 @@ fn ambient_override(key: &OsStr, value: &OsStr) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Route {
+pub enum Route {
     Ordinary,
     Facts,
     CallerDependent,
@@ -55,7 +55,7 @@ pub(crate) enum Route {
 
 /// Lexical only: the supervisor never opens caller paths or expands response
 /// files. A marked request cannot feed source compilation to either lane.
-pub(crate) fn route(request: &Compile) -> Route {
+pub fn route(request: &Compile) -> Route {
     if !request
         .env_vars
         .iter()
@@ -88,7 +88,7 @@ pub(crate) fn route(request: &Compile) -> Route {
     }
 }
 
-pub(crate) fn eligible(request: &Compile) -> bool {
+pub fn eligible(request: &Compile) -> bool {
     route(request) == Route::Facts
 }
 
@@ -111,7 +111,7 @@ fn empty_stdin(input: &impl std::os::fd::AsFd) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn answer(request: &Compile, memo: &ProbeMemo) -> Result<CompileFinished> {
+pub fn answer(request: &Compile, memo: &ProbeMemo) -> Result<CompileFinished> {
     let route = route(request);
     ensure!(
         matches!(route, Route::Facts | Route::CallerDependent),

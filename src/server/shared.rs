@@ -429,6 +429,24 @@ impl SharedExecutor {
         }))
     }
 
+    async fn admit(&self, operation: &Operation) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        let _waiting = activity::ChildActivity::waiting();
+        let slots = self.executors.as_ref();
+        #[cfg(all(
+            feature = "dist-client",
+            target_env = "gnu",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        let slots = select_lane(slots, &self.inspection_facts, operation);
+        #[cfg(not(all(
+            feature = "dist-client",
+            target_env = "gnu",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )))]
+        let _ = operation;
+        Ok(slots.acquire().await?)
+    }
+
     async fn execute<C>(
         &self,
         service: SccacheService<C>,
@@ -440,16 +458,7 @@ impl SharedExecutor {
     {
         // Bound outstanding executors separately from physical compiler work.
         let activity = activity::current().context("missing shared compile activity")?;
-        let waiting = activity::ChildActivity::waiting();
-        let slots = self.executors.as_ref();
-        #[cfg(all(
-            feature = "dist-client",
-            target_env = "gnu",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        ))]
-        let slots = select_lane(slots, &self.inspection_facts, &operation);
-        let _slot = slots.acquire().await?;
-        drop(waiting);
+        let _slot = self.admit(&operation).await?;
         ensure!(
             peer::alive(peer.context.pidfd.as_fd())?,
             "compile requester exited"
