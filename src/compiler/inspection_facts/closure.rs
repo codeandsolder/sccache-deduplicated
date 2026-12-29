@@ -27,13 +27,16 @@ fn stable_locale(environment: &[(OsString, OsString)]) -> bool {
             .filter(|v| !v.is_empty())
     };
     let plain = |value: &OsStr| matches!(value.to_str(), Some("C" | "POSIX"));
-    if let Some(all) = get("LC_ALL") {
-        plain(all)
-    } else {
-        environment.iter().all(|(k, v)| {
-            !(k == "LANG" || k.as_encoded_bytes().starts_with(b"LC_")) || v.is_empty() || plain(v)
-        })
-    }
+    get("LC_ALL").map_or_else(
+        || {
+            environment.iter().all(|(k, v)| {
+                !(k == "LANG" || k.as_encoded_bytes().starts_with(b"LC_"))
+                    || v.is_empty()
+                    || plain(v)
+            })
+        },
+        plain,
+    )
 }
 
 type LocaleFiles = BTreeMap<PathBuf, Option<FileVersion>>;
@@ -193,7 +196,7 @@ impl HostLoader<'_> {
         let cwd = Path::new(&self.request.cwd);
         let loader = ElfLoader::open(self.request.exe.clone().into(), cwd)?;
         if let Some(interpreter) = &loader.interpreter
-            && !interpreter.canonicalize().ok().is_some_and(|p| {
+            && !interpreter.canonicalize().is_ok_and(|p| {
                 ["/usr/lib", "/usr/lib64", "/lib", "/lib64"]
                     .iter()
                     .any(|d| p.starts_with(d))
