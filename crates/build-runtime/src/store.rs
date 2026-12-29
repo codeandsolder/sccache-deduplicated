@@ -3136,18 +3136,33 @@ impl NativeStore {
     /// destination storage errors.
     pub async fn admit_verified_group_until(
         &self,
+        existing: UploadReservation,
+        staged: Vec<StagedBlob>,
+        deadline: Instant,
+        check: impl Fn() -> Result<()> + Send,
+    ) -> Result<(UploadReservation, Vec<StagedBlob>)> {
+        self.admit_verified_group_until_with_clock(existing, staged, deadline, check, Instant::now)
+            .await
+    }
+
+    async fn admit_verified_group_until_with_clock(
+        &self,
         mut existing: UploadReservation,
         mut staged: Vec<StagedBlob>,
         deadline: Instant,
         check: impl Fn() -> Result<()> + Send,
+        now: impl Fn() -> Instant + Send,
     ) -> Result<(UploadReservation, Vec<StagedBlob>)> {
         let mut delay = Duration::from_millis(10);
+        let mut last_pressure: Option<anyhow::Error> = None;
         loop {
             check()?;
-            ensure!(
-                Instant::now() < deadline,
-                "resident admission deadline exceeded"
-            );
+            if now() >= deadline {
+                return Err(last_pressure.map_or_else(
+                    || anyhow!("resident admission deadline exceeded"),
+                    |error| error.context("resident admission deadline exceeded"),
+                ));
+            }
             let store = self.clone();
             let (pins, sealed, admission) = tokio::task::spawn_blocking(move || {
                 let admission = store.admit_verified_group(&mut existing, &mut staged);
@@ -3159,20 +3174,20 @@ impl NativeStore {
             match admission {
                 Ok(()) => {
                     check()?;
-                    ensure!(
-                        Instant::now() < deadline,
-                        "resident admission deadline exceeded"
-                    );
+                    ensure!(now() < deadline, "resident admission deadline exceeded");
                     return Ok((existing, staged));
                 }
                 Err(error)
                     if error.is::<StageSpaceExhausted>()
                         || error.is::<crate::NativeServiceBusy>() =>
                 {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let remaining = deadline.saturating_duration_since(now());
                     if remaining.is_zero() {
                         return Err(error.context("resident admission deadline exceeded"));
                     }
+                    // If the wait consumes the deadline, retain the typed final
+                    // capacity observation instead of losing it at the next loop.
+                    last_pressure = Some(error);
                     tokio::time::sleep(delay.min(remaining)).await;
                     delay = (delay * 2).min(Duration::from_millis(200));
                 }

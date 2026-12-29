@@ -686,6 +686,10 @@ fn trace_reclamation(report: &SpaceReport, started: u64) {
             report.plan_invalidated.to_string(),
         ),
         (
+            "sccache.collection_passes",
+            report.collection_passes.to_string(),
+        ),
+        (
             "sccache.collected_blobs",
             report.collected_blobs.to_string(),
         ),
@@ -740,7 +744,17 @@ fn trace_reclamation(report: &SpaceReport, started: u64) {
     if let Some(regret) = report.eviction_regret {
         trace_eviction_regret(&mut span, regret);
     }
-    let timing = report.timing;
+    trace_reclamation_timing(&mut span, report.timing);
+    if let Some(plan) = report.reclamation {
+        trace_reclamation_plan(&mut span, plan);
+    }
+    latency_trace::submit(vec![span]);
+}
+
+fn trace_reclamation_timing(
+    span: &mut sccache::latency_trace::LatencySpan,
+    timing: sccache::build_runtime::SpaceMaintenanceTiming,
+) {
     span.attributes.extend(
         [
             ("sccache.maintenance_total_ns", timing.total),
@@ -752,10 +766,6 @@ fn trace_reclamation(report: &SpaceReport, started: u64) {
         ]
         .map(|(key, duration)| (key, duration.as_nanos().to_string())),
     );
-    if let Some(plan) = report.reclamation {
-        trace_reclamation_plan(&mut span, plan);
-    }
-    latency_trace::submit(vec![span]);
 }
 
 fn trace_eviction_regret(
