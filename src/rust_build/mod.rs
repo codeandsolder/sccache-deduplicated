@@ -525,9 +525,34 @@ const OUTPUT_TAG: &[u8] =
 
 /// Keep the directory inode stable even when clean empties its contents.
 /// A waiter on the directory lock must never proceed on a deleted inode.
-struct OutputDirectory {
+struct LockedOutputRoot {
     path: PathBuf,
     lock: fs::File,
+}
+
+impl LockedOutputRoot {
+    fn open(path: PathBuf) -> Result<Self> {
+        let lock = fs::File::open(&path)?;
+        lock.lock()?;
+        Ok(Self { path, lock })
+    }
+
+    /// Only a genuinely empty directory can become a managed output root.
+    /// A legacy inventory or caller-owned metadata does not grant ownership
+    /// of its parent. All callers hold the same root lock.
+    fn mark_if_empty(&self) -> Result<bool> {
+        if fs::read_dir(&self.path)?.next().transpose()?.is_some() {
+            return Ok(false);
+        }
+        fs::File::create_new(self.path.join(OUTPUT_MARKER))?.write_all(OUTPUT_TAG)?;
+        Ok(true)
+    }
+}
+
+/// A persistent build may write or clean only an explicitly marked root.
+/// Nextest may instead retain just the lock while owning its private child.
+struct OutputDirectory {
+    root: LockedOutputRoot,
 }
 
 impl OutputDirectory {
@@ -542,15 +567,13 @@ impl OutputDirectory {
             !workspace.root.starts_with(&path),
             "output directory cannot contain the workspace root"
         );
-        let lock = fs::File::open(&path)?;
-        lock.lock()?;
-        let marker = path.join(OUTPUT_MARKER);
+        let root = LockedOutputRoot::open(path)?;
+        let marker = root.path.join(OUTPUT_MARKER);
         if create && !marker.try_exists()? {
             ensure!(
-                fs::read_dir(&path)?.next().transpose()?.is_none(),
+                root.mark_if_empty()?,
                 "refusing to claim a nonempty unmarked output directory"
             );
-            fs::write(&marker, OUTPUT_TAG)?;
         }
         let mut signature = [0; OUTPUT_SIGNATURE.len()];
         fs::File::open(marker)?.read_exact(&mut signature)?;
@@ -558,11 +581,11 @@ impl OutputDirectory {
             signature == OUTPUT_SIGNATURE,
             "not a marked build output directory"
         );
-        Ok(Some(Self { path, lock }))
+        Ok(Some(Self { root }))
     }
 
     fn clean(&self) -> Result<()> {
-        for entry in fs::read_dir(&self.path)? {
+        for entry in fs::read_dir(&self.root.path)? {
             let entry = entry?;
             if entry.file_name() == OUTPUT_MARKER {
                 continue;
@@ -573,12 +596,12 @@ impl OutputDirectory {
                 fs::remove_file(entry.path())?;
             }
         }
-        self.lock.sync_all()?;
+        self.root.lock.sync_all()?;
         Ok(())
     }
 }
 
-impl Drop for OutputDirectory {
+impl Drop for LockedOutputRoot {
     fn drop(&mut self) {
         // This guard owns the directory lock, not the lifetime of every
         // transient CLOEXEC copy inherited by unrelated concurrent forks.
@@ -941,9 +964,10 @@ impl BuildRequest<'_> {
         } else {
             OutputDirectory::open(&self.target_root, self.workspace, true)?
         };
-        let target_root = output
-            .as_ref()
-            .map_or_else(|| self.target_root.clone(), |output| output.path.clone());
+        let target_root = output.as_ref().map_or_else(
+            || self.target_root.clone(),
+            |output| output.root.path.clone(),
+        );
         let lock_path = self.workspace.root.join("Cargo.lock");
         let lock = Lockfile::load(&lock_path)?;
         ensure!(
@@ -1648,7 +1672,7 @@ mod tests {
         assert_eq!(fs::read_dir(&target)?.count(), 1);
         // Model a transient descriptor inherited during an unrelated fork.
         // Explicit owner unlock must release the lock despite that copy.
-        let inherited = output.lock.try_clone()?;
+        let inherited = output.root.lock.try_clone()?;
         drop(output);
         waiter.try_lock()?;
         drop(inherited);

@@ -49,7 +49,7 @@ fn main() {
     println!("cargo::rustc-env=DISCOVERY_MARKER=nextest");
 }
 RUST
-printf '%s\n' '#[test] fn unit_witness() { assert_eq!(2 + 2, 4); }' > src/lib.rs
+printf '%s\n' '//! ManagedNextestDocWitness' '#[test] fn unit_witness() { assert_eq!(2 + 2, 4); }' > src/lib.rs
 printf '%s\n' 'fn main() { println!("real child"); }' > src/main.rs
 cat > tests/publications.rs <<'RUST'
 #[test]
@@ -85,6 +85,28 @@ run=(nextest run --binaries-metadata "$meta" --user-config-file none --ignore-de
 run_without_build "$root/ordinary.log" "${run[@]}" --run-ignored default
 run_without_build "$root/ignored.log" "${run[@]}" --run-ignored only -E 'test(=explicitly_ignored)'
 [[ -s $meta ]]
+# Caller-owned nonempty roots must not be retroactively claimed for doc.
+[[ ! -e $CARGO_TARGET_DIR/CACHEDIR.TAG ]]
+if managed_cargo doc --workspace --no-deps --locked >"$root/foreign-doc.out" 2>"$root/foreign-doc.err"; then exit 1; fi
+grep -Fq 'refusing to claim a nonempty unmarked output directory' "$root/foreign-doc.err"
+[[ -s $meta && ! -e $CARGO_TARGET_DIR/CACHEDIR.TAG ]]
+
+# The standard plain-suite provider keeps metadata outside its fresh target.
+# Execute real list/run and persistent docs consecutively against one empty
+# target inode, matching the failed ngspice post-golden workflow.
+export CARGO_TARGET_DIR="$root/doc-target" CARGO_BUILD_BUILD_DIR="$root/doc-target"
+mkdir "$CARGO_TARGET_DIR"
+doc_meta="$root/doc-inventory.json"
+managed_cargo nextest list "${common[@]}" >"$doc_meta"
+grep -Fxq 'Signature: 8a477f597d28d172789f06886806bc55' "$CARGO_TARGET_DIR/CACHEDIR.TAG"
+run_without_build "$root/doc-ordinary.log" nextest run --binaries-metadata "$doc_meta" --user-config-file none --ignore-default-filter --no-fail-fast --no-tests=fail --run-ignored default
+managed_cargo doc --workspace --no-deps --locked >"$root/doc.out" 2>"$root/doc.err"
+grep -Fq 'ManagedNextestDocWitness' "$CARGO_TARGET_DIR/doc/native_nextest/index.html"
+[[ -s $doc_meta && -s $CARGO_TARGET_DIR/sccache-nextest/current ]]
+run_without_build "$root/doc-retained.log" nextest run --binaries-metadata "$doc_meta" --user-config-file none --ignore-default-filter --no-fail-fast --no-tests=fail --run-ignored default
+export CARGO_TARGET_DIR="$root/target" CARGO_BUILD_BUILD_DIR="$root/target"
+[[ -s $meta && ! -e $CARGO_TARGET_DIR/CACHEDIR.TAG ]]
+
 # A failed replacement leaves the first inventory runnable. A subsequent
 # successful scoped list retires it, never removing the caller's metadata.
 if managed_cargo nextest list "${common[@]}" --package missing-package >"$root/failed.json" 2>"$root/failed.stderr"; then exit 1; fi
