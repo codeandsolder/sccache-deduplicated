@@ -102,6 +102,8 @@ pub struct Manifest {
     pub features: BTreeMap<String, Vec<String>>,
     pub targets: Vec<Target>,
     pub lint_arguments: Vec<String>,
+    /// Affirmative policy owned by Cargo itself, not a rustc lint namespace.
+    pub(crate) cargo_lint_requirements: Vec<String>,
     pub metadata: Option<Value>,
 }
 
@@ -590,9 +592,18 @@ fn target(
     })
 }
 
-fn lint_arguments(document: &Table, workspace: Option<&Workspace>) -> Result<Vec<String>> {
+#[derive(Default)]
+struct LintConfiguration {
+    compiler_arguments: Vec<String>,
+    cargo_requirements: Vec<String>,
+}
+
+fn lint_configuration(
+    document: &Table,
+    workspace: Option<&Workspace>,
+) -> Result<LintConfiguration> {
     let Some(local) = optional_table(document.get("lints"), "lints")? else {
-        return Ok(Vec::new());
+        return Ok(LintConfiguration::default());
     };
     let lints = if boolean(local, "workspace", false)? {
         ensure!(
@@ -611,6 +622,7 @@ fn lint_arguments(document: &Table, workspace: Option<&Workspace>) -> Result<Vec
         local
     };
     let mut entries = Vec::new();
+    let mut configuration = LintConfiguration::default();
     for (tool, values) in lints {
         if tool == "workspace" {
             continue;
@@ -643,19 +655,34 @@ fn lint_arguments(document: &Table, workspace: Option<&Workspace>) -> Result<Vec
             } else {
                 format!("{tool}::{name}")
             };
-            entries.push((priority, name, flag, check_cfg));
+            if tool == "cargo" {
+                // These lints inspect Cargo's package/graph, not compiler
+                // diagnostics. Never forward them (or their configuration)
+                // to rustc, Clippy or rustdoc. Keep affirmative declarations
+                // for source-aware validation of the selected plan.
+                if level != "allow" || !check_cfg.is_empty() {
+                    configuration
+                        .cargo_requirements
+                        .push(format!("{name}={level}"));
+                }
+            } else {
+                entries.push((priority, name, flag, check_cfg));
+            }
         }
     }
     // Lower priority first: specific lint overrides must follow groups.
     entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut args = Vec::new();
     for (_, name, flag, check_cfg) in entries {
-        args.extend([flag.to_owned(), name]);
+        configuration
+            .compiler_arguments
+            .extend([flag.to_owned(), name]);
         for cfg in check_cfg {
-            args.extend(["--check-cfg".to_owned(), cfg]);
+            configuration
+                .compiler_arguments
+                .extend(["--check-cfg".to_owned(), cfg]);
         }
     }
-    Ok(args)
+    Ok(configuration)
 }
 
 /// Collect candidates independently of explicit declarations so that a
@@ -1004,13 +1031,15 @@ impl Manifest {
         for target in &targets {
             reader.is_file(&target.source)?;
         }
+        let lints = lint_configuration(&document, workspace)?;
         Ok(Self {
             root,
             package: fields,
             dependencies: deps,
             features,
             targets,
-            lint_arguments: lint_arguments(&document, workspace)?,
+            lint_arguments: lints.compiler_arguments,
+            cargo_lint_requirements: lints.cargo_requirements,
             metadata: package.get("metadata").cloned(),
         })
     }
@@ -1050,6 +1079,10 @@ dead_code = "allow"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(native_build)"] }
 [workspace.lints.clippy]
 all = { level = "warn", priority = -2 }
+[workspace.lints.cargo]
+unknown_lints = "deny"
+unused_dependencies = "allow"
+non_kebab_case_features = { level = "warn", priority = -1 }
 "#,
         )?;
         write_package(
@@ -1098,6 +1131,13 @@ edition = "2021"
                 "unexpected_cfgs",
                 "--check-cfg",
                 "cfg(native_build)"
+            ]
+        );
+        assert_eq!(
+            a.cargo_lint_requirements,
+            [
+                "cargo::non_kebab_case_features=warn",
+                "cargo::unknown_lints=deny"
             ]
         );
         Ok(())

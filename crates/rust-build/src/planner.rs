@@ -1184,6 +1184,21 @@ impl<'a> Planner<'a> {
                 );
             }
         }
+        for &index in &self.active_units {
+            let unit = &self.graph.units[index];
+            // Cargo suppresses package-owned lint policy when consuming a
+            // non-path dependency. Do not silently discard policy belonging
+            // to a selected package or an active mutable path dependency.
+            if unit.root || self.graph.sources[unit.package].is_none() {
+                let manifest = self.unit_manifest(index);
+                ensure!(
+                    manifest.cargo_lint_requirements.is_empty(),
+                    "native Cargo package-level lint evaluation is unsupported for {}: {}",
+                    manifest.package.name,
+                    manifest.cargo_lint_requirements.join(", ")
+                );
+            }
+        }
         self.active_count = readiness.reverse_topological().len();
         Ok(())
     }
@@ -2489,6 +2504,260 @@ mod tests {
     use super::*;
     use crate::{Lockfile, ResolveOptions, Sources};
     use std::fs;
+
+    fn lint_package(root: &Path, name: &str, body: &str) -> Result<()> {
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname={name:?}\nversion='1.0.0'\nedition='2024'\n{body}"),
+        )?;
+        Ok(())
+    }
+
+    fn lint_graph(
+        sources: &Sources<'_>,
+        workspace: &Workspace,
+        toolchain: &Toolchain,
+    ) -> Result<Graph> {
+        Graph::resolve(
+            sources,
+            ResolveOptions {
+                selected: workspace.defaults.clone(),
+                features: BTreeSet::new(),
+                default_features: true,
+                all_features: false,
+                dev_dependencies: false,
+                host: toolchain.host.clone(),
+                target: toolchain.target.clone(),
+                source_jobs: std::num::NonZeroUsize::MIN,
+            },
+        )
+    }
+
+    fn assert_lint_pair(arguments: &[Vec<u8>], flag: &[u8], lint: &[u8]) {
+        assert!(
+            arguments
+                .windows(2)
+                .any(|pair| pair[0] == flag && pair[1] == lint),
+            "missing compiler lint {:?}",
+            String::from_utf8_lossy(lint)
+        );
+    }
+
+    fn assert_lint_plan(
+        graph: &Graph,
+        workspace: &Workspace,
+        settings: &Settings,
+        toolchain: &Toolchain,
+        root: &Path,
+    ) -> Result<()> {
+        let options = PlanOptions {
+            mode: Mode::Check,
+            ..PlanOptions::default()
+        };
+        let (planner, ready) = Planner::select(
+            graph,
+            workspace,
+            settings,
+            toolchain,
+            &options,
+            root.join("intermediate"),
+            root.join("target"),
+        )?
+        .lower()?;
+        for index in ready.reverse_topological() {
+            let Action::Compile { unit, .. } = planner.nodes[index].action else {
+                continue;
+            };
+            let PlanAction::Compile { command, .. } = planner.prepare(index)?.action else {
+                bail!("expected compiler");
+            };
+            let args = &command.arguments;
+            assert!(args.iter().all(|arg| !arg.starts_with(b"cargo::")));
+            if graph.units[unit].root {
+                assert_lint_pair(args, b"-D", b"unsafe_code");
+                assert_lint_pair(args, b"-W", b"clippy::pedantic");
+            } else {
+                assert_lint_pair(args, b"-D", b"unused");
+                assert_lint_pair(args, b"-A", b"dead_code");
+                assert_lint_pair(args, b"-D", b"rustdoc::broken_intra_doc_links");
+                assert_lint_pair(args, b"--check-cfg", b"cfg(native_build)");
+                assert_lint_pair(args, b"--cap-lints", b"allow");
+                let unused = args
+                    .iter()
+                    .position(|arg| arg == b"unused")
+                    .context("missing lint")?;
+                let dead = args
+                    .iter()
+                    .position(|arg| arg == b"dead_code")
+                    .context("missing lint")?;
+                assert!(unused < dead, "specific override must follow group");
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_local_cargo_policy_rejected(
+        graph: &Graph,
+        workspace: &Workspace,
+        settings: &Settings,
+        toolchain: &Toolchain,
+        root: &Path,
+        package: &str,
+    ) -> Result<()> {
+        let error = Planner::select(
+            graph,
+            workspace,
+            settings,
+            toolchain,
+            &PlanOptions::default(),
+            root.join("intermediate"),
+            root.join("target"),
+        )
+        .err()
+        .context("local Cargo policy was silently discarded")?;
+        assert!(
+            format!("{error:#}").contains(&format!(
+                "native Cargo package-level lint evaluation is unsupported for {package}: cargo::"
+            )),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_lints_are_separate_for_registry_dependencies_and_selected_packages() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let app = root.join("consumer");
+        let dependency = root.join("leased-source-1.0.0");
+        lint_package(
+            &app,
+            "consumer",
+            r#"
+[dependencies]
+leased-source = "=1.0.0"
+[lints.rust]
+unsafe_code = "deny"
+[lints.clippy]
+pedantic = "warn"
+[lints.cargo]
+unknown_lints = "allow"
+"#,
+        )?;
+        lint_package(
+            &dependency,
+            "leased-source",
+            r#"
+[lints.cargo]
+non_kebab_case_features = "deny"
+unknown_lints = "deny"
+unused_dependencies = "deny"
+[lints.rust]
+unused = { level = "deny", priority = -1 }
+dead_code = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(native_build)"] }
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+"#,
+        )?;
+        let workspace = Workspace::discover(&app.join("Cargo.toml"))?;
+        let settings = Settings::default();
+        let toolchain =
+            crate::CompilerIdentity::test_toolchain(&app)?.platforms(None, &settings)?;
+        let lock = Lockfile {
+            version: Some(4),
+            packages: vec![
+                crate::LockedPackage {
+                    name: "consumer".into(),
+                    version: "1.0.0".parse()?,
+                    source: None,
+                    checksum: None,
+                    dependencies: vec!["leased-source".into()],
+                },
+                crate::LockedPackage {
+                    name: "leased-source".into(),
+                    version: "1.0.0".parse()?,
+                    source: Some(crate::registry::CRATES_IO.into()),
+                    checksum: Some("12".repeat(32)),
+                    dependencies: Vec::new(),
+                },
+            ],
+        };
+        let provider = |request: &crate::RegistryRequest| {
+            crate::test_support::registry_projection(&dependency, request)
+        };
+        let mut sources = Sources::new(&workspace, lock, None, root.join("sources"));
+        sources.package_tree = Some(&provider);
+        let mut graph = lint_graph(&sources, &workspace, &toolchain)?;
+        assert_lint_plan(&graph, &workspace, &settings, &toolchain, root)?;
+        let dep = graph
+            .units
+            .iter()
+            .position(|unit| graph.packages[unit.package].package.name == "leased-source")
+            .context("registry dependency missing")?;
+        assert!(graph.sources[graph.units[dep].package].is_some());
+        // The normal CLI selects workspace paths. Explicitly model a
+        // selected registry package too, so source origin alone cannot
+        // suppress a package's own affirmative policy.
+        for unit in &mut graph.units {
+            unit.root = false;
+        }
+        graph.units[dep].root = true;
+        graph.roots = vec![dep];
+        assert_local_cargo_policy_rejected(
+            &graph,
+            &workspace,
+            &settings,
+            &toolchain,
+            root,
+            "leased-source",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_lints_reject_unsupported_active_path_and_inherited_consumer_policy() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let settings = Settings::default();
+        let dependency = root.join("path-dep");
+        lint_package(
+            &dependency,
+            "path-dep",
+            "[lints.cargo]\nunused_dependencies='deny'\n",
+        )?;
+        for (name, body, rejected) in [
+            (
+                "path-consumer",
+                "[dependencies]\npath-dep={path='../path-dep'}\n",
+                "path-dep",
+            ),
+            (
+                "inherited-consumer",
+                "[workspace]\n[workspace.lints.cargo]\nunknown_lints='deny'\n[lints]\nworkspace=true\n",
+                "inherited-consumer",
+            ),
+        ] {
+            let app = root.join(name);
+            lint_package(&app, name, body)?;
+            let workspace = Workspace::discover(&app.join("Cargo.toml"))?;
+            let toolchain =
+                crate::CompilerIdentity::test_toolchain(&app)?.platforms(None, &settings)?;
+            let sources = Sources::new(
+                &workspace,
+                Lockfile::default(),
+                None,
+                root.join(name).join("sources"),
+            );
+            let graph = lint_graph(&sources, &workspace, &toolchain)?;
+            assert_local_cargo_policy_rejected(
+                &graph, &workspace, &settings, &toolchain, root, rejected,
+            )?;
+        }
+        Ok(())
+    }
 
     fn extern_name_fixture(root: &Path) -> Result<()> {
         fs::create_dir(root.join("src"))?;
