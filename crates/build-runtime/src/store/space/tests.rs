@@ -2608,3 +2608,69 @@ fn partially_written_forecast_is_only_charged_for_remaining_capacity() -> Result
     assert_eq!(store.space_status()?.staged_bytes, Some(0));
     Ok(())
 }
+
+#[tokio::test]
+async fn resident_admission_deadline_after_wait_retains_capacity_observation() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let allocated = allocation_for(dir.path(), b"pinned resident")?;
+    let mut limits = policy();
+    limits.max_resident_bytes = Some(allocated);
+    limits.target_resident_bytes = Some(allocated);
+    let store = NativeStore::open_managed(1, dir.path(), dir.path(), limits)?;
+    let first = store.stage(&b"pinned resident"[..])?;
+    let root = NativeStore::blob_retention_manifest(first.reference())?;
+    let id = store.publish_tree(&root, vec![first])?;
+    let pinned = store.lookup_tree(id)?.context("missing pinned resident")?;
+
+    let data = b"new verified result";
+    let blob = BlobRef {
+        id: ContentId::of(data),
+        size: data.len() as u64,
+    };
+    let manifest = ResultManifest {
+        exit_code: 0,
+        outputs: BTreeMap::from([("obj".into(), Artifact::File { blob, mode: None })]),
+        stdout: None,
+        stderr: None,
+    };
+    let existing = store.reserve_upload(&manifest)?;
+    let staged = store.seal_expected_physical(blob, crate::BlobEncoding::Raw, &data[..])?;
+    let requested = staged.allocated_bytes();
+    assert!(requested > 0 && requested <= allocated);
+    let origin = Instant::now();
+    let deadline = origin + Duration::from_secs(10);
+    let observations = AtomicUsize::new(0);
+    // Initial attempt and retry-delay calculation see time remaining.
+    // The following iteration sees an elapsed deadline, without a timing race.
+    let now = || {
+        if observations.fetch_add(1, Ordering::Relaxed) < 2 {
+            origin
+        } else {
+            deadline
+        }
+    };
+    let result = store
+        .admit_verified_group_until_with_clock(existing, vec![staged], deadline, || Ok(()), now)
+        .await;
+    let Err(error) = result else {
+        anyhow::bail!("pinned resident limit must prevent result admission");
+    };
+    assert_eq!(observations.load(Ordering::Relaxed), 3);
+    assert_eq!(error.to_string(), "resident admission deadline exceeded");
+    let pressure = error
+        .downcast_ref::<StageSpaceExhausted>()
+        .context("deadline must retain the last typed capacity observation")?;
+    assert_eq!(pressure.requested, requested);
+    assert_eq!(pressure.reserved, 0);
+    assert_eq!(pressure.resident, allocated + requested);
+    assert_eq!(pressure.limit, allocated);
+    assert!(pressure.available > 0);
+    assert_eq!(store.stats()?.allocated_bytes, allocated);
+    assert_eq!(store.space_status()?.staged_bytes, Some(0));
+    assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+    assert_eq!(store.evict_tree(id)?, crate::Eviction::Pinned);
+    drop(pinned);
+    Ok(())
+}
