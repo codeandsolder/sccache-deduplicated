@@ -6439,6 +6439,92 @@ fn planned_clippy_executes_with_external_policy() -> Result<()> {
 
 #[test]
 #[ignore = "requires real FUSE and an isolated distributed test fleet"]
+fn native_planned_literal_macro_includes_track_content() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("native-macro-includes-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let mut service =
+        cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default(), None)?;
+    fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
+    let workspace = root.join("workspace");
+    let fixtures = workspace.join("src/fixtures/disconnected");
+    fs::create_dir_all(&fixtures)?;
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname='literal-capture'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(
+        workspace.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"literal-capture\"\nversion = \"0.1.0\"\n",
+    )?;
+    fs::write(
+        workspace.join("src/main.rs"),
+        r#"
+        fn main() {
+            macro_rules! capture {
+                ($phase:literal, $name:literal) => { (
+                    include_bytes!(concat!("fixtures/", $phase, "/", $name, ".bin")),
+                    include_str!(concat!("fixtures/", $phase, "/", $name, ".seq")),
+                ) };
+            }
+            macro_rules! phase {
+                ($name:literal, $present:literal, $pending:literal) => {
+                    (capture!($name, "throughput"), $present, $pending)
+                };
+            }
+            let ((packet, sequence), present, pending) = phase!("disconnected", false, 1);
+            println!("{}:{sequence}:{present}:{pending}", std::str::from_utf8(packet).unwrap());
+        }
+        "#,
+    )?;
+    let packet = fixtures.join("throughput.bin");
+    let sequence = fixtures.join("throughput.seq");
+    let sibling = fixtures.join("unrelated.bin");
+    fs::write(&packet, b"before")?;
+    fs::write(&sequence, b"7")?;
+    fs::write(&sibling, b"unused")?;
+    let run = |expected: &[u8]| -> Result<sccache::server::ServerStats> {
+        run_native_plan_fixture(
+            &service,
+            &workspace,
+            &root,
+            &["build", "--locked", "--offline"],
+        )?;
+        let result = Command::new(workspace.join("target/debug/literal-capture")).output()?;
+        assert!(result.status.success());
+        assert_eq!(result.stdout, expected);
+        // A fresh intermediate tree must consult the action cache.
+        fs::remove_dir_all(workspace.join("target"))?;
+        service.stats()
+    };
+    let executed =
+        |stats: &sccache::server::ServerStats| stats.dist_compiles.values().sum::<usize>();
+    let before = service.stats()?;
+    let cold = run(b"before:7:false:1\n")?;
+    assert!(executed(&cold) > executed(&before));
+
+    fs::write(&sibling, b"ignore")?;
+    let warm = run(b"before:7:false:1\n")?;
+    assert_eq!(executed(&warm), executed(&cold));
+    assert!(warm.cache_hits.all() > cold.cache_hits.all());
+
+    fs::write(&packet, b"change")?;
+    let changed_packet = run(b"change:7:false:1\n")?;
+    assert!(executed(&changed_packet) > executed(&warm));
+
+    fs::write(&sequence, b"8")?;
+    let changed_sequence = run(b"change:8:false:1\n")?;
+    assert!(executed(&changed_sequence) > executed(&changed_packet));
+    assert_eq!(changed_sequence.dist_errors, before.dist_errors);
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real FUSE and an isolated distributed test fleet"]
 fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Result<()> {
     let temp = tempfile::Builder::new()
         .prefix("native-plan-")

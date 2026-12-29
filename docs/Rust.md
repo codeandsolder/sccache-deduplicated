@@ -284,10 +284,13 @@ Planned mutable packages select the crate source operand and its module/include
 closure before execution. Other targets in the same package do not implicitly
 participate. The package manifest, explicitly declared auxiliary inputs and
 graph-owned prerequisite artifacts are separate inputs; generated build output
-directories are separate graph edges. Macro-generated paths that cannot be
-resolved from ordinary Rust module and include expressions must be declared in
-package metadata. Immutable registry packages retain their selected source
-tree, and their reachable Rust sources select the program environment inputs.
+directories are separate graph edges. File-local, textually scoped single-arm
+`macro_rules!` literal captures can forward file names through nested calls to
+`include!`, `include_bytes!` and `include_str!`. Substitution is bounded; paths
+requiring unsupported expansion (including qualified, imported or repeated
+macro patterns) must still be declared in package metadata. Immutable registry
+packages retain their selected source tree, and their reachable Rust sources
+select the program environment inputs.
 Native link candidates and the selected toolchain are inputs to the action.
 
 Metadata-only API checks issued by a build script can reuse the same declared

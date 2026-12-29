@@ -18,6 +18,8 @@ use std::{
 };
 use syn::LitStr;
 
+mod literal_macros;
+
 type Environment<'a> = BTreeMap<&'a OsStr, &'a OsStr>;
 type References = BTreeMap<PathBuf, (bool, bool)>;
 type FactsIndex = BTreeMap<crate::build_runtime::ContentId, SourceFacts>;
@@ -285,6 +287,27 @@ fn inline_directory(prefix: &[TokenTree]) -> Option<String> {
     None
 }
 
+fn record_include(source: bool, arguments: &[TokenTree], facts: &mut SourceFacts) -> bool {
+    let Some(expression) = string_expression(first_argument(arguments)) else {
+        return false;
+    };
+    for segment in &expression {
+        if let Segment::Environment(name) = segment {
+            if owned_path(OsStr::new(name)) {
+                facts.coordinates.insert(name.as_bytes().to_vec());
+            } else {
+                facts.environment.insert(name.as_bytes().to_vec());
+            }
+        }
+    }
+    facts.references.push(Reference {
+        module: None,
+        expression,
+        source,
+    });
+    true
+}
+
 fn references(tokens: TokenStream, module_path: &Path, facts: &mut SourceFacts) {
     let tokens = tokens.into_iter().collect::<Vec<_>>();
     let mut index = 0;
@@ -307,22 +330,7 @@ fn references(tokens: TokenStream, module_path: &Path, facts: &mut SourceFacts) 
                 && builtin_include(&tokens[..index]) =>
             {
                 let arguments = arguments.stream().into_iter().collect::<Vec<_>>();
-                if let Some(expression) = string_expression(first_argument(&arguments)) {
-                    for segment in &expression {
-                        if let Segment::Environment(name) = segment {
-                            if owned_path(OsStr::new(name)) {
-                                facts.coordinates.insert(name.as_bytes().to_vec());
-                            } else {
-                                facts.environment.insert(name.as_bytes().to_vec());
-                            }
-                        }
-                    }
-                    facts.references.push(Reference {
-                        module: None,
-                        expression,
-                        source: name == "include",
-                    });
-                } else {
+                if !record_include(name == "include", &arguments, facts) {
                     references(arguments.into_iter().collect(), module_path, facts);
                 }
                 index += 3;
@@ -389,6 +397,9 @@ pub(super) fn source_facts(bytes: &[u8]) -> SourceFacts {
             || source.contains("env"))
         && let Ok(tokens) = source.parse::<TokenStream>()
     {
+        if source.contains("macro_rules") && source.contains("include") {
+            literal_macros::collect(tokens.clone(), &mut facts);
+        }
         references(tokens, Path::new(""), &mut facts);
     }
     facts
@@ -486,7 +497,7 @@ pub(super) fn capture_shared_sources(
     ))]
     {
         let key = sccache_binary_codec::encoding()
-            .digest(b"rust-source-facts-index-v4\0", &crate_name)?;
+            .digest(b"rust-source-facts-index-v5\0", &crate_name)?;
         native
             .installed_tree_memo()
             .host_facts()
@@ -686,6 +697,190 @@ mod tests {
         assert!(captured.environment.literal.is_empty());
         Ok(())
     }
+
+    const LITERAL_MACRO_FIXTURE: &[u8] = br#"
+            macro_rules! captures {
+                ($dir:literal) => { [
+                    include_bytes!(concat!("fixtures/associated/", $dir, "/control.bin")),
+                    include_bytes!(concat!("fixtures/associated/", $dir, "/global.bin")),
+                    include_bytes!(concat!("fixtures/associated/", $dir, "/station-0.bin")),
+                    include_bytes!(concat!("fixtures/associated/", $dir, "/station-1.bin")),
+                    include_bytes!(concat!("fixtures/associated/", $dir, "/station-2.bin")),
+                    include_bytes!(concat!("fixtures/associated/", $dir, "/airtime.bin")),
+                    include_bytes!(concat!("fixtures/associated/", $dir, "/interference.bin")),
+                    include_bytes!(concat!("fixtures/associated/", $dir, "/throughput.bin")),
+                ] };
+            }
+            const FIRST: &[&[u8]] = &captures!("mlo-before");
+            const SECOND: &[&[u8]] = &captures!("mlo-after");
+            const THIRD: &[&[u8]] = &captures!("single-before");
+            const FOURTH: &[&[u8]] = &captures!("single-after");
+            fn captures_for_phase() {
+                macro_rules! capture {
+                    ($phase:literal, $name:literal) => { (
+                        include_bytes!(concat!("fixtures/reassociated/", $phase, "/", $name, ".bin")),
+                        core::include_str!(concat!("fixtures/reassociated/", $phase, "/", $name, ".seq")),
+                    ) };
+                }
+                macro_rules! phase {
+                    ($name:literal, $present:literal, $pending:literal) => { (
+                        capture!($name, "global"),
+                        capture!($name, "station-0"),
+                        capture!($name, "station-2"),
+                        capture!($name, "airtime"),
+                        capture!($name, "throughput"),
+                        $present, $pending,
+                    ) };
+                }
+                let _ = [
+                    phase!("idle", false, 1),
+                    phase!("associated", true, 0),
+                    phase!("settled", true, -1),
+                    phase!("disconnected", false, 1),
+                ];
+            }
+            macro_rules! generated {
+                ($file:literal,) => { include!(concat!("fixtures/", $file)) };
+            }
+            generated!("generated.inc",);
+            const DIRECT: &str = include_str!("fixtures/direct.txt");
+            "#;
+
+    #[test]
+    fn literal_macro_include_closure_selects_nested_and_direct_inputs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let source = root.join("hminfo.rs");
+        std::fs::write(&source, LITERAL_MACRO_FIXTURE)?;
+        let mut expected = BTreeSet::from([source.clone()]);
+        for dir in ["mlo-before", "mlo-after", "single-before", "single-after"] {
+            for name in [
+                "control",
+                "global",
+                "station-0",
+                "station-1",
+                "station-2",
+                "airtime",
+                "interference",
+                "throughput",
+            ] {
+                expected.insert(root.join(format!("fixtures/associated/{dir}/{name}.bin")));
+            }
+        }
+        for phase in ["idle", "associated", "settled", "disconnected"] {
+            for name in ["global", "station-0", "station-2", "airtime", "throughput"] {
+                for extension in ["bin", "seq"] {
+                    expected.insert(
+                        root.join(format!("fixtures/reassociated/{phase}/{name}.{extension}")),
+                    );
+                }
+            }
+        }
+        expected.insert(root.join("fixtures/direct.txt"));
+        expected.insert(root.join("fixtures/generated.inc"));
+        expected.insert(root.join("fixtures/generated-data"));
+        for path in expected.iter().filter(|path| *path != &source) {
+            std::fs::create_dir_all(path.parent().context("fixture path")?)?;
+            std::fs::write(path, b"fixture")?;
+        }
+        std::fs::write(
+            root.join("fixtures/generated.inc"),
+            br#"const DATA: &[u8] = include_bytes!("generated-data");"#,
+        )?;
+        std::fs::write(
+            root.join("fixtures/reassociated/settled/unrelated.bin"),
+            b"not referenced",
+        )?;
+        let mut index = FactsIndex::new();
+        for _ in 0..2 {
+            let mut selected = BTreeSet::new();
+            capture(
+                &mut selected,
+                BTreeSet::from([source.clone()]),
+                &[],
+                &mut index,
+                None,
+            )?;
+            assert_eq!(selected, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn literal_macro_include_scope_does_not_guess_unsupported_bindings() {
+        let facts = source_facts(
+            br#"
+            macro_rules! read {
+                ($name:literal) => { include_bytes!(concat!("outer/", $name)) };
+            }
+            read!("first");
+            fn nested() {
+                macro_rules! read {
+                    ($name:literal) => { include_str!(concat!("inner/", $name)) };
+                }
+                read!("second");
+            }
+            read!("third");
+            other::read!("qualified");
+            use external::read as alias;
+            alias!("alias");
+            read!(not_a_literal);
+            read!("wrong", "arity");
+            read!("unexpected-trailing",);
+            macro_rules! unused {
+                ($name:literal) => { include_str!(concat!("unused/", $name)) };
+            }
+            {
+                macro_rules! read {
+                    ($name:expr) => { include_str!(concat!("unsupported/", $name)) };
+                }
+                read!("shadow");
+            }
+            {
+                #[cfg(any())]
+                macro_rules! read {
+                    ($name:literal) => { include_str!(concat!("conditional/", $name)) };
+                }
+                read!("conditional");
+            }
+            macro_rules! alternatives {
+                ($name:literal) => { include_str!(concat!("alternative/", $name)) };
+                () => { "" };
+            }
+            alternatives!("ambiguous");
+            macro_rules! repeating {
+                ($($name:literal),*) => { $(include_str!(concat!("repeat/", $name))),* };
+            }
+            repeating!("repeat");
+            macro_rules! hygienic {
+                ($name:literal) => { $crate::read!($name) };
+            }
+            hygienic!("hygienic");
+            macro_rules! foreign {
+                ($name:literal) => { foreign::include_str!(concat!("foreign/", $name)) };
+            }
+            foreign!("not-builtin");
+            macro_rules! cycle {
+                ($name:literal) => { cycle!($name) };
+            }
+            cycle!("recursive");
+            read!("last");
+            "#,
+        );
+        let paths = facts.resolve(
+            Path::new("/pkg/lib.rs"),
+            &Environment::new(),
+            &mut crate::dist::pkg::RustSourceEnvironment::default(),
+        );
+        assert_eq!(
+            paths.into_keys().collect::<BTreeSet<_>>(),
+            ["outer/first", "inner/second", "outer/third", "outer/last"]
+                .into_iter()
+                .map(|name| Path::new("/pkg").join(name))
+                .collect()
+        );
+    }
+
     #[test]
     fn retained_source_facts_resolve_current_environment_and_source_edits() -> Result<()> {
         let temp = tempfile::tempdir()?;
