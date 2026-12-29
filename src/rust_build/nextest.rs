@@ -1,6 +1,6 @@
 //! Nextest orchestrates discovery and execution; it never chooses a compiler
 //! or a stock Cargo build. A target-owned inventory keeps only run-time data.
-use super::{Mode, RustBuildArgs, managed_toolchain};
+use super::{LockedOutputRoot, Mode, RustBuildArgs, managed_toolchain};
 use crate::rust_toolchain::ReleaseRequest;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser as _;
@@ -160,12 +160,19 @@ fn request(args: &[OsString], channel: Option<&str>) -> Result<ReleaseRequest> {
 struct Store {
     path: PathBuf,
     _lock: fs::File,
+    // Root first, private store second. Keep both until list/run is finished,
+    // so clean cannot remove an active inventory from a marked target.
+    _target: LockedOutputRoot,
 }
 
 impl Store {
     fn open(target: &Path) -> Result<Self> {
         fs::create_dir_all(target)?;
-        let root = target.canonicalize()?.join(STORE);
+        let target = LockedOutputRoot::open(target.canonicalize()?)?;
+        // Fresh isolated roots should support subsequent persistent Cargo
+        // commands (e.g. doc). Nonempty caller-owned roots remain unmarked.
+        target.mark_if_empty()?;
+        let root = target.path.join(STORE);
         match fs::DirBuilder::new().mode(0o700).create(&root) {
             Ok(()) => fs::write(root.join("owner"), OWNER)?,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -184,6 +191,7 @@ impl Store {
         Ok(Self {
             path: root,
             _lock: lock,
+            _target: target,
         })
     }
 
@@ -382,7 +390,78 @@ pub(super) fn run(input: &[OsString]) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{OUTPUT_MARKER, OUTPUT_TAG, OutputDirectory, Workspace};
     use super::*;
+
+    fn fixture_workspace(root: &Path) -> Result<Workspace> {
+        fs::create_dir(root.join("src"))?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='0.1.0'\n",
+        )?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        Workspace::discover(&root.join("Cargo.toml"))
+    }
+
+    #[test]
+    fn fresh_inventory_parent_supports_persistent_output_and_serializes_clean() -> Result<()> {
+        let workspace_dir = tempfile::tempdir()?;
+        let workspace = fixture_workspace(workspace_dir.path())?;
+        let target = tempfile::tempdir()?;
+        let store = Store::open(target.path())?;
+        assert_eq!(fs::read(target.path().join(OUTPUT_MARKER))?, OUTPUT_TAG);
+
+        // A persistent build or clean must take this same parent inode lock.
+        // An independent target remains available during the inventory.
+        let waiter = fs::File::open(target.path())?;
+        assert!(matches!(
+            waiter.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        let independent = tempfile::tempdir()?;
+        let independent_output = OutputDirectory::open(independent.path(), &workspace, true)?
+            .context("independent output root missing")?;
+        drop(independent_output);
+
+        let generation = tempfile::Builder::new()
+            .prefix("suite-")
+            .tempdir_in(&store.path)?;
+        fs::write(generation.path().join("owner"), OWNER)?;
+        let inventory = generation.path().to_owned();
+        store.activate(generation)?;
+        drop(store);
+        // A following cargo doc claims the already marked target.
+        waiter.try_lock()?;
+        waiter.unlock()?;
+        let output = OutputDirectory::open(target.path(), &workspace, true)?
+            .context("persistent output root missing")?;
+        assert!(inventory.is_dir());
+        drop(output);
+        let reopened = Store::open(target.path())?;
+        assert_eq!(reopened.current()?.as_ref(), Some(&inventory));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_inventory_parent_is_not_retroactively_claimed() -> Result<()> {
+        let workspace_dir = tempfile::tempdir()?;
+        let workspace = fixture_workspace(workspace_dir.path())?;
+        let target = tempfile::tempdir()?;
+        let legacy = target.path().join(STORE);
+        fs::DirBuilder::new().mode(0o700).create(&legacy)?;
+        fs::write(legacy.join("owner"), OWNER)?;
+        let foreign = legacy.join("suite-user-created");
+        fs::create_dir(&foreign)?;
+
+        let store = Store::open(target.path())?;
+        drop(store);
+        assert!(!target.path().join(OUTPUT_MARKER).exists());
+        assert!(OutputDirectory::open(target.path(), &workspace, true).is_err());
+        assert_eq!(fs::read(legacy.join("owner"))?, OWNER);
+        assert!(foreign.is_dir());
+        Ok(())
+    }
+
     #[test]
     fn runner_is_pinned_before_execution_and_independent_of_provider_path() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -408,6 +487,7 @@ mod tests {
         let foreign = target.path().join(".nextest-binaries.ordinary");
         fs::write(&foreign, b"caller metadata")?;
         let store = Store::open(target.path())?;
+        assert!(!target.path().join(OUTPUT_MARKER).exists());
         let generation = || -> Result<tempfile::TempDir> {
             let dir = tempfile::Builder::new()
                 .prefix("suite-")
@@ -430,6 +510,11 @@ mod tests {
         assert_eq!(store.current()?.as_ref(), Some(&second_path));
         assert!(!first_path.exists() && !abandoned.exists());
         assert!(foreign_sub.is_dir());
+        drop(store);
+        let workspace_dir = tempfile::tempdir()?;
+        let workspace = fixture_workspace(workspace_dir.path())?;
+        assert!(OutputDirectory::open(target.path(), &workspace, true).is_err());
+        assert!(!target.path().join(OUTPUT_MARKER).exists());
         assert_eq!(fs::read(foreign)?, b"caller metadata");
         Ok(())
     }
