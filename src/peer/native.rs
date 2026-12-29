@@ -686,6 +686,10 @@ fn trace_reclamation(report: &SpaceReport, started: u64) {
             report.plan_invalidated.to_string(),
         ),
         (
+            "sccache.collection_passes",
+            report.collection_passes.to_string(),
+        ),
+        (
             "sccache.collected_blobs",
             report.collected_blobs.to_string(),
         ),

@@ -658,8 +658,12 @@ regenerations. Unmeasured roots and blob demand use a transfer-cost estimate
 are checkpointed as advisory local observations without changing action or
 content identities. The denominator uses physical allocation rather than
 logical length. Snapshots and block clones may retain filesystem blocks:
-only post-GC statvfs establishes free space. A healthy pass also performs a
-bounded, opportunistic sweep of synthetic singleton retention roots. It can
+only post-GC statvfs establishes free space. Retirement revalidates leases
+and pressure between owner sets. Small retirements share bounded GC scans
+and directory barriers until a collection can serve a waiting admission,
+meet the current target, or fill the configured GC batch. The last partial
+batch is collected even when a new lease interrupts the plan. A healthy
+pass also performs a bounded, opportunistic sweep of synthetic singleton retention roots. It can
 remove such a root only when another non-incremental tree still owns the
 content; an action result alone is insufficient because result identity
 changes can retire it. Package-associated, incremental and leased singleton
@@ -729,7 +733,7 @@ When trace collection is enabled, workers export:
   occurred or a healthy pass took at least 100 ms, with planned roots/groups and unique predicted allocation,
   committed root/batch counts (including bounded partial-owner batches), invalidated-plan status, compacted singleton roots,
   monotonic phase timings (preparation, planning, root retirement, garbage
-  collection, compaction, and total), collected blob counts and
+  collection, compaction, and total), GC passes, collected blob counts and
   allocation removed after successful unlink/sync, failed collection attempts,
   and predicted allocation with observed input/delivery demand, including its
   distinct union and current-generation union (not proof of future reuse),

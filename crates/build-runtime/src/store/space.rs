@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 
-use redb::{ReadableDatabase, ReadableTable};
+use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
@@ -376,6 +376,8 @@ pub struct SpaceReport {
     pub compacted_retention_roots: usize,
     /// Content unlinked and durably retired from the allocation ledger.
     pub collected_blobs: u64,
+    /// Bounded GC scans, including the initial pending-only pass.
+    pub collection_passes: usize,
     pub collected_logical_bytes: u64,
     pub collected_allocated_bytes: u64,
     pub collected_demand_allocated_bytes: ReclamationDemand,
@@ -776,15 +778,35 @@ impl NativeStore {
     ) -> Result<SpaceReport> {
         let targets = ReclaimTargets::new(self, policy, incoming)?;
         let mut timing = SpaceMaintenanceTiming::default();
-        let mut collected = timed(&mut timing.garbage_collection, || {
-            self.collect_garbage(policy.gc_batch)
-        })?;
-        let mut progress = collected.blobs != 0;
-        let mut observe = || -> Result<(u64, u64, SpaceCharges)> {
-            let (available, charges) = space()?;
-            Ok((available, self.resident_bytes()?, charges))
+        let mut collection_passes = 0;
+        let mut collect = || {
+            collection_passes += 1;
+            timed(&mut timing.garbage_collection, || {
+                self.collect_garbage(policy.gc_batch)
+            })
         };
-        let (mut free, mut resident, mut charges) = observe()?;
+        let mut collected = collect()?;
+        let mut progress = collected.blobs != 0;
+        let mut observe = |check_queue: bool| -> Result<_> {
+            let (available, charges) = space()?;
+            let read = self.inner.db.begin_read()?;
+            let allocated = super::allocation::totals(&read)?;
+            let count = if check_queue {
+                read.open_table(super::PENDING_DELETIONS)?.len()?
+            } else {
+                0
+            };
+            Ok((
+                available,
+                allocated.resident()?,
+                charges,
+                PendingQueue {
+                    bytes: allocated.pending,
+                    count,
+                },
+            ))
+        };
+        let (mut free, mut resident, mut charges, _) = observe(false)?;
         let mut evicted_roots = 0;
         let mut evicted_groups = 0;
         let mut plan_invalidated = false;
@@ -793,7 +815,7 @@ impl NativeStore {
         if targets.needs_reclaim(self, free, resident, charges)? {
             timed(&mut timing.planning, || self.drop_idle_views(None))?;
             let previous_free = free;
-            (free, resident, charges) = observe()?;
+            (free, resident, charges, _) = observe(false)?;
             progress |= free > previous_free;
         }
         let deficit = targets.reclaim_deficit(self, free, resident, charges)?;
@@ -803,11 +825,14 @@ impl NativeStore {
             })?;
             reclamation = Some(plan.report);
             let previous_free = free;
-            (free, resident, charges) = observe()?;
+            let mut queue_after_gc;
+            (free, resident, charges, queue_after_gc) = observe(true)?;
             progress |= free > previous_free;
+            let mut deficit = targets.reclaim_deficit(self, free, resident, charges)?;
             let mut start = 0;
+            let mut uncollected = false;
             for end in plan.batch_ends {
-                if !targets.needs_reclaim(self, free, resident, charges)? {
+                if deficit == 0 {
                     break;
                 }
                 let observations = timed(&mut timing.retirement, || {
@@ -826,10 +851,31 @@ impl NativeStore {
                     observe_eviction(event);
                 }
                 progress = true;
-                collected.merge(timed(&mut timing.garbage_collection, || {
-                    self.collect_garbage(policy.gc_batch)
-                })?);
-                (free, resident, charges) = observe()?;
+                uncollected = true;
+                if end == plan.targets.len() {
+                    break;
+                }
+                let pending;
+                (free, resident, charges, pending) = observe(true)?;
+                // Retirement still commits and notifies one owner set at a time.
+                // Keep small sets in the real pending queue until a bounded GC
+                // can serve a waiter, reach the target, or fill its object batch.
+                deficit = targets.reclaim_deficit(self, free, resident, charges)?;
+                if pending.grew_by(
+                    queue_after_gc,
+                    policy.gc_batch,
+                    targets.collection_threshold(free, resident, charges, deficit),
+                ) {
+                    collected.merge(collect()?);
+                    uncollected = false;
+                    (free, resident, charges, queue_after_gc) = observe(true)?;
+                    deficit = targets.reclaim_deficit(self, free, resident, charges)?;
+                }
+            }
+            if uncollected {
+                // A later pin can invalidate the plan after earlier commits.
+                collected.merge(collect()?);
+                (free, resident, charges, _) = observe(false)?;
             }
         }
         let net_available = free.saturating_sub(charges.forecast);
@@ -862,6 +908,7 @@ impl NativeStore {
             reclamation,
             compacted_retention_roots: 0,
             collected_blobs: collected.blobs,
+            collection_passes,
             collected_logical_bytes: collected.logical_bytes,
             collected_allocated_bytes: collected.allocated_bytes,
             collected_demand_allocated_bytes: collected.demand_allocated_bytes,
@@ -877,6 +924,21 @@ impl NativeStore {
     #[cfg(test)]
     fn eviction_candidates(&self, limit: usize) -> Result<Vec<EvictionTarget>> {
         Ok(self.plan_evictions(limit)?.targets)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingQueue {
+    bytes: u64,
+    count: u64,
+}
+
+impl PendingQueue {
+    // Preexisting pinned or failed pending files were already offered to
+    // GC. Re-counting them would force a useless scan after every root.
+    const fn grew_by(self, baseline: Self, batch: usize, bytes: u64) -> bool {
+        self.count.saturating_sub(baseline.count) >= batch as u64
+            || self.bytes.saturating_sub(baseline.bytes) >= bytes
     }
 }
 
@@ -904,6 +966,30 @@ impl ReclaimTargets {
                 target.min(policy.resident_limit().saturating_sub(incoming.resident))
             }),
         })
+    }
+
+    fn collection_threshold(
+        &self,
+        free: u64,
+        resident: u64,
+        charges: SpaceCharges,
+        deficit: u64,
+    ) -> u64 {
+        // Do not wait for the soft retention target to expose enough real
+        // space for an admission already refused at the hard watermark.
+        let physical = self
+            .policy
+            .min_available_bytes
+            .saturating_add(self.incoming.forecast)
+            .saturating_sub(free.saturating_sub(charges.forecast));
+        let resident = resident
+            .saturating_add(charges.admitted)
+            .saturating_add(self.incoming.resident)
+            .saturating_sub(self.policy.resident_limit());
+        [physical, resident]
+            .into_iter()
+            .filter(|gap| *gap != 0)
+            .fold(deficit, u64::min)
     }
 
     fn needs_reclaim(
