@@ -1067,10 +1067,11 @@ impl BuildRequest<'_> {
         // namespace. A planning-only request has already returned above.
         namespace.content()?;
         let (planner, readiness) = selected_plan.lower()?;
-        let status = execute_plan(&planner, readiness, &graph, args, lease, fixes)?;
+        let copier = namespace.publication_copier()?;
+        let status = execute_plan(&planner, readiness, &graph, args, lease, fixes, &copier)?;
         if args.message_format.is_some() && status == 0 {
             let (libraries, messages) = planner.nextest_inventory()?;
-            build_plan::publish(&libraries)?;
+            build_plan::publish(&libraries, Some(&copier))?;
             let mut out = io::stdout().lock();
             for message in messages {
                 serde_json::to_writer(&mut out, &message)?;
@@ -1238,6 +1239,7 @@ fn execute_plan(
     args: &RustBuildArgs,
     lease: &crate::build_namespace::ScratchLease,
     fixes: Option<&fix::Fixes>,
+    copier: &crate::build_runtime::intermediate_fs::PublicationCopier,
 ) -> Result<i32> {
     let config = Config::load()?;
     let session = CompileSession::new(&config, true)?.with_lease(lease);
@@ -1256,11 +1258,16 @@ fn execute_plan(
             if args.verbose > 0 {
                 eprintln!("{}", node.label);
             }
-            let completion =
-                build_plan::execute_node(&session, &node, artifact_ready, |command, diagnostic| {
+            let completion = build_plan::execute_node(
+                &session,
+                &node,
+                artifact_ready,
+                copier,
+                |command, diagnostic| {
                     fixes.map_or(Ok(()), |fixes| fixes.observe(command, diagnostic))
-                })
-                .with_context(|| node.label.clone())?;
+                },
+            )
+            .with_context(|| node.label.clone())?;
             planner.complete(index, completion)
         },
     )?;

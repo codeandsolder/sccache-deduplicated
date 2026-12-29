@@ -724,6 +724,13 @@ When trace collection is enabled, workers export:
   entries into the per-blob backfill wait, and rediscoveries after a timed wait.
   Zero means not observed up to interval completion or failure. Warm/untraced jobs
   do not allocate this breakdown, read its clock, or count blob operations.
+- `planner_artifact_publication`: a completed frontend publication batch
+  separate from compiler result delivery. Reports logical and staged allocated
+  bytes, retained and cloned files, and bounded-lane wait, verified open,
+  copy, staging and final name-persistence timings. Allocation is per-file
+  stat accounting, not unique disk occupancy. Retained sources use the same
+  mount's verified spool and an independent destination, avoiding an extra
+  FUSE read without changing action or result identity.
 - `native_cas_retention`: existing periodic cache sample, including unique
   live allocation, shared allocation, effective root references, demand
   activation generation, old retained allocation, separate local-input and

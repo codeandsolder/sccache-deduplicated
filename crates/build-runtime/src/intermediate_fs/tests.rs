@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     os::fd::AsRawFd,
     sync::{
         Condvar,
@@ -576,6 +576,8 @@ fn mounted_reference_can_execute_with_publication_descriptor_still_open() -> Res
     assert_eq!(content.fetches.load(Ordering::SeqCst), 1);
     drop(publication);
     drop(filesystem);
+    verify_publication_copier_reuses_verified_spool_and_preserves_independent_files()?;
+    verify_publication_copier_rejects_attachment_mutation_before_finishing()?;
     Ok(())
 }
 
@@ -711,6 +713,235 @@ fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> 
     drop(open);
     drop(filesystem);
     assert_eq!(fs::read_dir(&mount)?.count(), 0);
+    Ok(())
+}
+
+fn verify_publication_copier_reuses_verified_spool_and_preserves_independent_files() -> Result<()> {
+    let session = Ticket([33; 32]);
+    let (scratch, mount, content, filesystem) = mount_fixture(session)?;
+    let copier = filesystem.publication_copier(&mount)?;
+    let source = mount.join("result");
+    let alias = mount.join("result-alias");
+    publish(&source, session, GOOD)?;
+    fs::hard_link(&source, &alias)?;
+    assert_eq!(fs::read(&source)?, GOOD);
+    let pinned = crate::PinnedInput::open(&alias, false)?;
+    let mut output = tempfile::tempfile_in(scratch.path())?;
+    assert!(copier.copy_retained(&pinned, &output)?.is_some());
+    let mut bytes = vec![0; GOOD.len()];
+    output.read_exact_at(&mut bytes, 0)?;
+    assert_eq!(bytes, GOOD);
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 1);
+    // The final destination must be independent even after a successful clone.
+    output.write_all(b"changed")?;
+    assert_eq!(fs::read(&source)?, GOOD);
+
+    // A cold direct copy populates the very same spool a subsequent FUSE
+    // consumer reads. It neither needs a second fetch nor a private FUSE copy.
+    let cold = mount.join("cold");
+    publish(&cold, session, OTHER)?;
+    let pinned = crate::PinnedInput::open(&cold, false)?;
+    assert!(copier.copy_retained(&pinned, &output)?.is_some());
+    assert_eq!(fs::read(&cold)?, OTHER);
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 2);
+
+    let ordinary = mount.join("ordinary");
+    fs::write(&ordinary, OTHER)?;
+    let pinned = crate::PinnedInput::open(&ordinary, false)?;
+    assert!(copier.copy_retained(&pinned, &output)?.is_none());
+    let foreign = scratch.path().join("foreign");
+    fs::write(&foreign, OTHER)?;
+    let pinned = crate::PinnedInput::open(&foreign, false)?;
+    assert!(copier.copy_retained(&pinned, &output)?.is_none());
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+fn verify_publication_copier_rejects_attachment_mutation_before_finishing() -> Result<()> {
+    let session = Ticket([34; 32]);
+    let (scratch, mount, content, filesystem) = mount_fixture(session)?;
+    let copier = filesystem.publication_copier(&mount)?;
+    let source = mount.join("result");
+    publish(&source, session, GOOD)?;
+    let pinned = crate::PinnedInput::open(&source, false)?;
+    let before = intermediate_observation(&pinned)?.context("missing initial attachment")?;
+    let stage = tempfile::tempfile_in(scratch.path())?;
+    let (started, waiting) = mpsc::channel();
+    let gate = Arc::new(FetchGate {
+        only: Some(blob(GOOD)),
+        started,
+        released: Mutex::new(false),
+        ready: Condvar::new(),
+    });
+    *lock(&content.gate)? = Some(Arc::clone(&gate));
+    std::thread::scope(|scope| -> Result<()> {
+        let copy = scope.spawn(|| copier.copy_retained(&pinned, &stage));
+        let changed = (|| -> Result<()> {
+            waiting.recv_timeout(Duration::from_secs(5))?;
+            // A truncating writer detaches the actual shared inode without
+            // fetching the old content and invalidates the attachment.
+            drop(fs::File::create(&source)?);
+            let publication = fs::File::open(&source)?;
+            attach_intermediate(&publication, before.reference)?;
+            let fresh = crate::PinnedInput::open(&source, false)?;
+            assert_ne!(intermediate_observation(&fresh)?, Some(before));
+            Ok(())
+        })();
+        gate.release();
+        changed?;
+        let result = copy
+            .join()
+            .map_err(|_| anyhow::anyhow!("publication copier panicked"))?;
+        assert!(result.is_err());
+        assert_eq!(fs::read(&source)?, GOOD);
+        Ok(())
+    })
+}
+
+struct DescriptorContent {
+    reference: IntermediateReference,
+    physical: PathBuf,
+    opens: AtomicUsize,
+}
+
+impl IntermediateContent for DescriptorContent {
+    fn authorize(&self, reference: IntermediateReference) -> Result<()> {
+        ensure!(
+            reference == self.reference,
+            "unexpected benchmark attachment"
+        );
+        Ok(())
+    }
+
+    fn open_verified(&self, reference: IntermediateReference) -> Result<Option<File>> {
+        self.authorize(reference)?;
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(File::open(&self.physical)?))
+    }
+
+    fn fetch(&self, _: IntermediateReference, _: &mut dyn Write) -> Result<()> {
+        anyhow::bail!("descriptor fixture should not fall back to another fetch")
+    }
+}
+
+fn benchmark_destination(root: &Path, cross_device: bool) -> Result<File> {
+    if cross_device {
+        Ok(File::from(rfs::memfd_create(
+            "publication-copy",
+            rfs::MemfdFlags::CLOEXEC,
+        )?))
+    } else {
+        Ok(tempfile::tempfile_in(root)?)
+    }
+}
+
+fn benchmark_bytes(file: &mut File, expected: &[u8]) -> Result<u64> {
+    file.rewind()?;
+    let mut actual = Vec::new();
+    file.read_to_end(&mut actual)?;
+    assert_eq!(actual, expected);
+    Ok(file.metadata()?.blocks() * 512)
+}
+
+fn publication_copy_trial(
+    copier: &PublicationCopier,
+    leased: &Path,
+    root: &Path,
+    expected: &[u8],
+    cross_device: bool,
+    direct: bool,
+) -> Result<()> {
+    let mut output = benchmark_destination(root, cross_device)?;
+    let start = Instant::now();
+    let pinned = crate::PinnedInput::open(leased, false)?;
+    let cloned = if direct {
+        copier
+            .copy_retained(&pinned, &output)?
+            .context("missing retained copy")?
+            .cloned
+    } else {
+        let mut reader = pinned.open_data()?;
+        ensure!(io::copy(&mut (&mut reader).take(pinned.size()?), &mut output)? == pinned.size()?);
+        pinned.verify()?;
+        false
+    };
+    let elapsed = start.elapsed();
+    let allocated = benchmark_bytes(&mut output, expected)?;
+    eprintln!(
+        "publication_copy cross_device={cross_device} direct={direct} cloned={cloned} logical={} allocated={allocated} elapsed={elapsed:?}",
+        expected.len()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "controlled warm FUSE publication microbenchmark; requires /dev/fuse"]
+fn publication_copy_benchmark() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mount = root.path().join("mount");
+    let backing = root.path().join("backing");
+    let spool = root.path().join("spool");
+    for path in [&mount, &backing, &spool] {
+        fs::create_dir(path)?;
+    }
+    let mut expected = vec![0; 32 * 1024 * 1024];
+    blake3::Hasher::new()
+        .update(b"publication fixture")
+        .finalize_xof()
+        .fill(&mut expected[..8 * 1024 * 1024]);
+    let tail = expected.len() - 7;
+    expected[tail..].copy_from_slice(b"fixture");
+    let physical = root.path().join("verified");
+    let file = File::create_new(&physical)?;
+    file.set_len(expected.len() as u64)?;
+    file.write_all_at(&expected[..8 * 1024 * 1024], 0)?;
+    file.write_all_at(&expected[tail..], tail as u64)?;
+    drop(file);
+    let reference = IntermediateReference {
+        session: Ticket([35; 32]),
+        blob: blob(&expected),
+    };
+    let content = Arc::new(DescriptorContent {
+        reference,
+        physical,
+        opens: AtomicUsize::new(0),
+    });
+    let filesystem =
+        mount_intermediates(&mount, &backing, &spool, reference.session, content.clone())?;
+    let leased = mount.join("artifact");
+    create_intermediate(&leased, reference)?;
+    let copier = filesystem.publication_copier(&mount)?;
+    // Establish a warm verified spool before comparing identical copies.
+    let mut warm = File::open(&leased)?;
+    let mut first = [0; 1];
+    warm.read_exact(&mut first)?;
+    drop(warm);
+    let pinned = crate::PinnedInput::open(&leased, false)?;
+    let mut alias = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&content.physical)?;
+    let error = copier
+        .copy_retained(&pinned, &alias)
+        .expect_err("cannot overwrite the verified spool");
+    assert!(error.to_string().contains("independent regular inode"));
+    benchmark_bytes(&mut alias, &expected)?;
+    drop(alias);
+    for trial in 0..3 {
+        for cross_device in [false, true] {
+            for direct in [trial % 2 == 0, trial % 2 != 0] {
+                publication_copy_trial(
+                    &copier,
+                    &leased,
+                    root.path(),
+                    &expected,
+                    cross_device,
+                    direct,
+                )?;
+            }
+        }
+    }
+    assert_eq!(content.opens.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
