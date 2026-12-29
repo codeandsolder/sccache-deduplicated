@@ -87,6 +87,12 @@ pub(super) struct SharedExecutor {
     pub(super) policy: SharedDaemonConfig,
     jobserver: Client,
     executors: Arc<tokio::sync::Semaphore>,
+    #[cfg(all(
+        feature = "dist-client",
+        target_env = "gnu",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    inspection_facts: tokio::sync::Semaphore,
     #[cfg(feature = "direct-metrics")]
     admission_lanes: Vec<crate::telemetry::AdmissionLane>,
     #[cfg(feature = "dist-client")]
@@ -226,6 +232,65 @@ impl Drop for GroupGuard {
     }
 }
 
+#[cfg(all(
+    feature = "dist-client",
+    target_env = "gnu",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+fn select_lane<'a>(
+    executors: &'a tokio::sync::Semaphore,
+    facts: &'a tokio::sync::Semaphore,
+    operation: &Operation,
+) -> &'a tokio::sync::Semaphore {
+    match operation {
+        Operation::Compile(request) if crate::compiler::inspection_facts::eligible(request) => {
+            facts
+        }
+        _ => executors,
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_env = "gnu",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[test]
+fn inspection_facts_remain_bounded_while_compile_admission_is_held() {
+    let bulk = tokio::sync::Semaphore::new(1);
+    let facts = tokio::sync::Semaphore::new(1);
+    let compile = |arg: &str| {
+        Operation::Compile(Compile {
+            client_pid: 1,
+            exe: "/release/bin/rustc".into(),
+            cwd: "/".into(),
+            args: vec![arg.into()],
+            env_vars: vec![(
+                crate::compiler::CARGO_INSPECTION_ROOT.into(),
+                "/release".into(),
+            )],
+            planned: None,
+        })
+    };
+    let _busy = select_lane(&bulk, &facts, &compile("input.rs"))
+        .try_acquire()
+        .unwrap();
+    assert!(
+        select_lane(&bulk, &facts, &compile("second.rs"))
+            .try_acquire()
+            .is_err()
+    );
+    let _info = select_lane(&bulk, &facts, &compile("-vV"))
+        .try_acquire()
+        .unwrap();
+    assert!(
+        select_lane(&bulk, &facts, &compile("-vV"))
+            .try_acquire()
+            .is_err()
+    );
+}
+
 impl SharedExecutor {
     pub(super) fn new(
         config: &Config,
@@ -282,6 +347,12 @@ impl SharedExecutor {
             #[cfg(feature = "dist-client")]
             preparations,
             executors,
+            #[cfg(all(
+                feature = "dist-client",
+                target_env = "gnu",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            inspection_facts: tokio::sync::Semaphore::new(1),
             #[cfg(feature = "direct-metrics")]
             admission_lanes,
             aliases: config.compiler_aliases.clone(),
@@ -322,6 +393,19 @@ impl SharedExecutor {
     where
         C: CommandCreatorSync + Clone + Send + Sync + 'static,
     {
+        #[cfg(all(
+            feature = "dist-client",
+            target_env = "gnu",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if let Operation::Compile(request) = &operation
+            && crate::compiler::inspection_facts::route(request)
+                == crate::compiler::inspection_facts::Route::Reject
+        {
+            return Message::WithoutBody(Response::Compile(CompileResponse::RejectedCompilation(
+                "read-only Cargo inspection refused a non-fact request".into(),
+            )));
+        }
         Message::WithBody(
             Response::Compile(CompileResponse::CompileStarted),
             Box::pin(async move {
@@ -357,7 +441,14 @@ impl SharedExecutor {
         // Bound outstanding executors separately from physical compiler work.
         let activity = activity::current().context("missing shared compile activity")?;
         let waiting = activity::ChildActivity::waiting();
-        let _slot = self.executors.acquire().await?;
+        let slots = self.executors.as_ref();
+        #[cfg(all(
+            feature = "dist-client",
+            target_env = "gnu",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        let slots = select_lane(slots, &self.inspection_facts, &operation);
+        let _slot = slots.acquire().await?;
         drop(waiting);
         ensure!(
             peer::alive(peer.context.pidfd.as_fd())?,

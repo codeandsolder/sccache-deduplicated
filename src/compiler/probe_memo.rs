@@ -561,6 +561,11 @@ impl ProbeMemo {
     /// Synchronous queries already running under an admitted blocking
     /// preparation use exactly the same verified transaction as detection.
     pub(super) fn run_sync(&self, invocation: &Invocation) -> Result<Output> {
+        self.run_sync_observed(invocation).map(|(output, _)| output)
+    }
+
+    /// The caller can distinguish a witnessed replay from an actual execution.
+    pub(super) fn run_sync_observed(&self, invocation: &Invocation) -> Result<(Output, bool)> {
         super::preparation::with_discovery_control(|control| {
             self.run_controlled(invocation, control)
         })
@@ -570,7 +575,7 @@ impl ProbeMemo {
         &self,
         invocation: &Invocation,
         control: &QueryControl<'_>,
-    ) -> Result<Output> {
+    ) -> Result<(Output, bool)> {
         control.check()?;
         // An initial PATH search occurs before the tracer attaches.
         // Opaque scripts may also reenter the managed daemon. Explicitly opaque
@@ -578,11 +583,15 @@ impl ProbeMemo {
         if invocation.capture_only || !invocation.witnessable() {
             return invocation
                 .execute(DiscoveryMode::CaptureOnly, control)
-                .map(|(output, _)| output);
+                .map(|(output, _)| (output, false));
         }
         // A shared slot retains the first observed result. If it is scoped
         // to another directory, use an independent per-directory slot. Do
         // not replace the first observation or serialize unrelated queries.
+        let observe = |candidate| {
+            let (output, update) = Self::query_record(invocation, candidate, control)?;
+            Ok(((output, matches!(update, RecordUpdate::Keep)), update))
+        };
         let key = invocation.shared_key();
         let result = self.transact_record(key, control, |candidate| {
             if let Some(Record::Observed(entry)) = &candidate
@@ -590,16 +599,13 @@ impl ProbeMemo {
             {
                 return Ok((None, RecordUpdate::Keep));
             }
-            Self::query_record(invocation, candidate, control)
-                .map(|(output, update)| (Some(output), update))
+            observe(candidate).map(|(output, update)| (Some(output), update))
         })?;
         control.check()?;
         if let Some(output) = result {
             return Ok(output);
         }
-        let output = self.transact_record(invocation.key(), control, |candidate| {
-            Self::query_record(invocation, candidate, control)
-        })?;
+        let output = self.transact_record(invocation.key(), control, observe)?;
         control.check()?;
         Ok(output)
     }

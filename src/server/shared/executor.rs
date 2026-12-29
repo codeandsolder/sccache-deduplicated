@@ -186,6 +186,33 @@ async fn execute_job(
     #[cfg(feature = "dist-client")] native_descriptors: UnixDatagram,
 ) -> Result<CompileFinished> {
     let session = IpcSession::connect(ServerConnection::new(Box::new(broker))?).await?;
+    #[cfg(all(
+        feature = "dist-client",
+        target_env = "gnu",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if let Operation::Compile(request) = &job.operation
+        && crate::compiler::inspection_facts::route(request)
+            != crate::compiler::inspection_facts::Route::Ordinary
+    {
+        use crate::compiler::inspection_facts::{Route, route};
+        // Never hand a marked request to the ordinary compile pipeline. A
+        // caller-dependent query keeps the existing physical admission and is
+        // never memoized. The isolated fact slot can only run a closed query.
+        activity::phase(activity::Phase::CompilerQuery);
+        let _physical = match route(request) {
+            Route::Facts => None,
+            Route::CallerDependent => Some(Client::with_remote(permit)?.acquire().await?),
+            Route::Ordinary | Route::Reject => bail!("invalid read-only Cargo compiler request"),
+        };
+        let request = request.clone();
+        let memo = crate::compiler::probe_memo::ProbeMemo::shared(memos);
+        return crate::compiler::preparation::blocking(
+            &tokio::runtime::Handle::current(),
+            move || crate::compiler::inspection_facts::answer(&request, &memo),
+        )
+        .await?;
+    }
     match job.operation {
         Operation::Compile(compile_request) => {
             compile(

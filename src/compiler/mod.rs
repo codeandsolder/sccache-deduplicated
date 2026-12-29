@@ -41,6 +41,18 @@ mod discovery;
 mod driver_plan;
 mod driver_transcript;
 #[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) mod inspection_facts;
+/// Pinned Cargo inspection's selection hint. This is not an authority: the
+/// credential-isolated executor must prove the selected mount and compiler.
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub(crate) const CARGO_INSPECTION_ROOT: &str = "SCCACHE_CARGO_INSPECTION_ROOT";
+
+#[cfg(all(
     target_os = "linux",
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
