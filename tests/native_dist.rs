@@ -6362,6 +6362,83 @@ fn run_native_plan_executable_tests(
 }
 
 #[test]
+#[ignore = "requires real FUSE, pinned rustdoc and an isolated distributed test fleet"]
+fn planned_docs_render_the_selected_same_name_target() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("planned-same-name-docs-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let mut service =
+        cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default(), None)?;
+    fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
+    let workspace = root.join("workspace");
+    let source = workspace.join("src");
+    fs::create_dir_all(source.join("bin"))?;
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nresolver='3'\n[package]\nname='same-name'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(
+        workspace.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"same-name\"\nversion = \"0.1.0\"\n",
+    )?;
+    fs::write(
+        source.join("lib.rs"),
+        "//! LibraryMarkerUnique\npub fn answer() -> u8 { 42 }\n",
+    )?;
+    fs::write(
+        source.join("main.rs"),
+        "//! BinaryMarkerUnique\nfn main() { assert_eq!(same_name::answer(), 42); }\n",
+    )?;
+    fs::write(
+        source.join("bin/extra-tool.rs"),
+        "//! ExtraMarkerUnique\nfn main() {}\n",
+    )?;
+    for (directory, selector, wanted, unwanted) in [
+        (
+            "default",
+            &[][..],
+            "LibraryMarkerUnique",
+            "BinaryMarkerUnique",
+        ),
+        (
+            "explicit",
+            &["--bin", "same-name"][..],
+            "BinaryMarkerUnique",
+            "LibraryMarkerUnique",
+        ),
+    ] {
+        let target = root.join(directory);
+        let output = native_fixture_command(&service, &workspace, &root, FixtureFrontend::Build)?
+            .env("RUSTDOCFLAGS", "-D warnings")
+            .args(["doc", "--locked", "--workspace", "--no-deps", "--offline"])
+            .args(selector)
+            .arg("--target-dir")
+            .arg(&target)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "native docs {directory}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let html = fs::read_to_string(target.join("doc/same_name/index.html"))?;
+        assert!(html.contains(wanted), "{directory}: missing {wanted}");
+        assert!(!html.contains(unwanted), "{directory}: found {unwanted}");
+        let other = target.join("doc/extra_tool/index.html");
+        if selector.is_empty() {
+            assert!(fs::read_to_string(other)?.contains("ExtraMarkerUnique"));
+        } else {
+            assert!(!other.try_exists()?);
+        }
+    }
+    assert_eq!(service.stats()?.dist_errors, 0);
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires real FUSE, pinned Clippy, and an isolated distributed test fleet"]
 fn planned_clippy_executes_with_external_policy() -> Result<()> {
     let temp = tempfile::Builder::new()

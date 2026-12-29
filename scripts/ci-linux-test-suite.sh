@@ -86,6 +86,7 @@ case "$tier" in
       discovery::guarded_launcher_follows_scripts_and_private_helper_pipelines
       native_driver_wrapper_contracts
       planned_clippy_executes_with_external_policy
+      planned_docs_render_the_selected_same_name_target
       native_planned_literal_macro_includes_track_content
       discovery::normalization_only_preserves_writable_and_excluded_metadata
       discovery::successful_exec_observations_retain_aliases_and_actual_images
