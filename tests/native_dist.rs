@@ -5753,7 +5753,7 @@ fn registry_source_fixture(root: &Path) -> Result<Vec<u8>> {
     let path = root.join("source.tar");
     let mut archive = tar::Builder::new(File::create_new(&path)?);
     for (name, bytes) in [
-        ("Cargo.toml", b"[package]\nname = \"leased-source\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[package.metadata.sccache-runtime]\npackages = [\"pkg-config\"]\n".as_slice()),
+        ("Cargo.toml", b"[package]\nname = \"leased-source\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[package.metadata.sccache-runtime]\npackages = [\"pkg-config\"]\n[lints.cargo]\nnon_kebab_case_features = \"deny\"\nunknown_lints = \"deny\"\nunused_dependencies = \"deny\"\n".as_slice()),
         ("src/lib.rs", b"mod nested; pub fn answer() -> u32 { nested::answer() }\n".as_slice()),
         ("src/nested.rs", b"pub fn answer() -> u32 { include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/answer.txt\")) }\n".as_slice()),
         ("build.rs", include_bytes!("fixtures/registry-leaf-probe-build.rs").as_slice()),
@@ -5809,7 +5809,7 @@ fn frontend_git_source(root: &Path) -> Result<(PathBuf, String, String)> {
     fs::create_dir_all(repo.join("src"))?;
     fs::write(
         repo.join("Cargo.toml"),
-        "[package]\nname='leased-git'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nleased-git-child={path='vendor/child'}\n",
+        "[package]\nname='leased-git'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nleased-git-child={path='vendor/child'}\n[lints.cargo]\nunknown_lints='deny'\n",
     )?;
     fs::write(
         repo.join("src/lib.rs"),

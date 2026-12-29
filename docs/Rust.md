@@ -26,6 +26,14 @@ For path patches reached through immutable packages, preflight validates
 required and declared edges without guessing the immutable parents' feature
 requests; the active graph resolves those requests after source acquisition.
 
+Cargo-owned manifest lints in `[lints.cargo]` are not compiler arguments.
+The native planner suppresses them for consumed immutable registry and Git
+dependencies, while preserving all compiler lint namespaces and ordering.
+Affirmative Cargo-owned policy on a selected or active path package is reported
+as unsupported before compilation until native package-level lint evaluation
+is implemented; the planner does not silently claim to enforce that policy.
+Explicit allow-only Cargo policy does not require such an evaluator.
+
 ## Compiler identity in telemetry
 
 Rust compile and key-component traces report the compiler version, release,
