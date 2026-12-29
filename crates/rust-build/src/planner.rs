@@ -1014,19 +1014,31 @@ impl<'a> Planner<'a> {
             if !resolved.root && self.options.has(crate::PlanFlag::NoDependencies) {
                 continue;
             }
-            for (target, spec) in graph.manifest(unit).targets.iter().enumerate() {
+            let targets = &graph.manifest(unit).targets;
+            // Cargo's default docs select the library over a same-crate-name
+            // binary in this package. Explicit selectors still name the writer.
+            let library_name = if resolved.root && !test && !self.options.explicit_targets() {
+                targets
+                    .iter()
+                    .find(|t| t.kind == TargetKind::Library)
+                    .map(|t| crate_name(&t.name))
+            } else {
+                None
+            };
+            for (target, spec) in targets.iter().enumerate() {
                 if !spec.required_features.is_subset(&resolved.features) {
                     continue;
                 }
                 let selected = if test {
                     self.options.selects_doctest(spec)
+                } else if resolved.root {
+                    self.selects(unit, spec)
+                        && !(spec.kind == TargetKind::Binary
+                            && library_name
+                                .as_ref()
+                                .is_some_and(|lib| *lib == crate_name(&spec.name)))
                 } else {
-                    spec.doc
-                        && if resolved.root {
-                            self.selects(unit, spec)
-                        } else {
-                            spec.kind == TargetKind::Library
-                        }
+                    spec.doc && spec.kind == TargetKind::Library
                 };
                 if !selected {
                     continue;
@@ -3473,6 +3485,104 @@ default-run = "shared"
                 }
                 assert_eq!(actual, expected, "{name} with {lib_options}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_doc_prefers_same_name_library_only_for_implicit_targets() -> Result<()> {
+        use crate::TargetSelection::{All, Named};
+        use TargetKind::{Binary, Library};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        write_pipeline_workspace(root)?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "//! Document the library, not the binary.",
+        )?;
+        fs::create_dir(root.join("src/bin"))?;
+        fs::write(root.join("src/bin/cli.rs"), "fn main() {}")?;
+        fs::write(root.join("src/bin/private.rs"), "fn main() {}")?;
+        fs::write(root.join("src/bin/gated.rs"), "fn main() {}")?;
+        let manifest = root.join("Cargo.toml");
+        let mut contents = fs::read_to_string(&manifest)?;
+        contents.push_str("\n[features]\nextra=[]\n[[bin]]\nname='gated'\nrequired-features=['extra']\n[[bin]]\nname='private'\ndoc=false\n");
+        fs::write(&manifest, contents)?;
+        let mut workspace = Workspace::discover(&manifest)?;
+        workspace.defaults.clone_from(&workspace.members);
+        let settings = Settings::default();
+        let toolchain =
+            crate::CompilerIdentity::test_toolchain(Path::new("."))?.platforms(None, &settings)?;
+        let graph = test_support::fixture_graph(root, &workspace, &toolchain)?;
+        for (targets, expected) in [
+            (
+                BTreeMap::new(),
+                vec![
+                    (Library, "leaf"),
+                    (Library, "middle"),
+                    (Library, "pipeline_bin"),
+                    (Binary, "cli"),
+                ],
+            ),
+            (
+                BTreeMap::from([(Binary, All)]),
+                vec![
+                    (Binary, "cli"),
+                    (Binary, "pipeline-bin"),
+                    (Binary, "private"),
+                ],
+            ),
+            (
+                BTreeMap::from([(Binary, Named(BTreeSet::from(["pipeline-bin".into()])))]),
+                vec![(Binary, "pipeline-bin")],
+            ),
+            (
+                BTreeMap::from([(Library, All)]),
+                vec![
+                    (Library, "leaf"),
+                    (Library, "middle"),
+                    (Library, "pipeline_bin"),
+                ],
+            ),
+        ] {
+            let options = PlanOptions {
+                mode: Mode::Doc,
+                flags: BTreeSet::from([crate::PlanFlag::NoDependencies]),
+                targets,
+                ..PlanOptions::default()
+            };
+            let (planner, _) = Planner::select(
+                &graph,
+                &workspace,
+                &settings,
+                &toolchain,
+                &options,
+                root.join("intermediate"),
+                root.join("target/debug"),
+            )?
+            .lower()?;
+            let mut observed = Vec::new();
+            for &index in &planner.requested {
+                let Action::Rustdoc {
+                    unit,
+                    target,
+                    test: false,
+                } = planner.nodes[index].action
+                else {
+                    bail!("unexpected documentation root");
+                };
+                let spec = planner.target(unit, target);
+                observed.push((spec.kind, spec.name.as_str()));
+                assert_eq!(
+                    planner.nodes[index].outputs,
+                    [root
+                        .join("target/doc")
+                        .join(crate_name(&spec.name))
+                        .join("index.html")]
+                );
+            }
+            observed.sort_unstable();
+            assert_eq!(observed, expected);
         }
         Ok(())
     }
