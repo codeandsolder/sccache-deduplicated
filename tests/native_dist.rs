@@ -6528,9 +6528,11 @@ fn native_planned_literal_macro_includes_track_content() -> Result<()> {
     let workspace = root.join("workspace");
     let fixtures = workspace.join("src/fixtures/disconnected");
     fs::create_dir_all(&fixtures)?;
+    let repeated_fixtures = workspace.join("validation/fixtures");
+    fs::create_dir_all(&repeated_fixtures)?;
     fs::write(
         workspace.join("Cargo.toml"),
-        "[package]\nname='literal-capture'\nversion='0.1.0'\nedition='2024'\n",
+        "[package]\nname='literal-capture'\nversion='0.1.0'\nedition='2024'\n[features]\ndefault=['relief']\nrelief=[]\n",
     )?;
     fs::write(
         workspace.join("Cargo.lock"),
@@ -6551,8 +6553,21 @@ fn native_planned_literal_macro_includes_track_content() -> Result<()> {
                     (capture!($name, "throughput"), $present, $pending)
                 };
             }
+            #[cfg(feature = "relief")]
+            macro_rules! fixtures {
+                ($($name:ident => $fixture:literal),+ $(,)?) => {
+                    $( fn $name() -> &'static [u8] {
+                        include_bytes!(concat!("../validation/fixtures/", $fixture))
+                    } )+
+                };
+            }
+            #[cfg(feature = "relief")]
+            fixtures! {
+                first_fixture => "first.step",
+                second_fixture => "second.step",
+            }
             let ((packet, sequence), present, pending) = phase!("disconnected", false, 1);
-            println!("{}:{sequence}:{present}:{pending}", std::str::from_utf8(packet).unwrap());
+            println!("{}:{sequence}:{present}:{pending}:{}:{}", std::str::from_utf8(packet).unwrap(), std::str::from_utf8(first_fixture()).unwrap(), std::str::from_utf8(second_fixture()).unwrap());
         }
         "#,
     )?;
@@ -6562,6 +6577,10 @@ fn native_planned_literal_macro_includes_track_content() -> Result<()> {
     fs::write(&packet, b"before")?;
     fs::write(&sequence, b"7")?;
     fs::write(&sibling, b"unused")?;
+    let first_fixture = repeated_fixtures.join("first.step");
+    let second_fixture = repeated_fixtures.join("second.step");
+    fs::write(&first_fixture, b"one")?;
+    fs::write(&second_fixture, b"two")?;
     let run = |expected: &[u8]| -> Result<sccache::server::ServerStats> {
         run_native_plan_fixture(
             &service,
@@ -6579,22 +6598,25 @@ fn native_planned_literal_macro_includes_track_content() -> Result<()> {
     let executed =
         |stats: &sccache::server::ServerStats| stats.dist_compiles.values().sum::<usize>();
     let before = service.stats()?;
-    let cold = run(b"before:7:false:1\n")?;
+    let cold = run(b"before:7:false:1:one:two\n")?;
     assert!(executed(&cold) > executed(&before));
 
     fs::write(&sibling, b"ignore")?;
-    let warm = run(b"before:7:false:1\n")?;
+    let warm = run(b"before:7:false:1:one:two\n")?;
     assert_eq!(executed(&warm), executed(&cold));
     assert!(warm.cache_hits.all() > cold.cache_hits.all());
 
     fs::write(&packet, b"change")?;
-    let changed_packet = run(b"change:7:false:1\n")?;
+    let changed_packet = run(b"change:7:false:1:one:two\n")?;
     assert!(executed(&changed_packet) > executed(&warm));
 
     fs::write(&sequence, b"8")?;
-    let changed_sequence = run(b"change:8:false:1\n")?;
+    let changed_sequence = run(b"change:8:false:1:one:two\n")?;
     assert!(executed(&changed_sequence) > executed(&changed_packet));
-    assert_eq!(changed_sequence.dist_errors, before.dist_errors);
+    fs::write(&first_fixture, b"new")?;
+    let changed_repeated_fixture = run(b"change:8:false:1:new:two\n")?;
+    assert!(executed(&changed_repeated_fixture) > executed(&changed_sequence));
+    assert_eq!(changed_repeated_fixture.dist_errors, before.dist_errors);
     service.stop()?;
     fleet.finish()?;
     Ok(())

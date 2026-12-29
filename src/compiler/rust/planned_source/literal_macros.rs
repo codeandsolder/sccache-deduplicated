@@ -13,10 +13,26 @@ const MAX_EXPANSION_DEPTH: usize = 16;
 const MAX_PARAMETERS: usize = 32;
 const MAX_GROUP_DEPTH: usize = 64;
 
+// Match only a bounded flat list of identifier => literal pairs. This shape
+// is used by generated, individually named fixture tests.
+const MAX_REPEATED_PAIRS: usize = 256;
+
+enum Matcher {
+    Literals {
+        parameters: Vec<String>,
+        trailing_comma: bool,
+    },
+    RepeatedPair {
+        identifier: String,
+        literal: String,
+        optional_trailing_comma: bool,
+    },
+}
+
 struct Rule {
-    parameters: Vec<String>,
-    trailing_comma: bool,
+    matcher: Matcher,
     body: TokenStream,
+    guards: Vec<String>,
 }
 
 fn arguments(tokens: &[TokenTree]) -> (Vec<&[TokenTree]>, bool) {
@@ -33,8 +49,104 @@ fn arguments(tokens: &[TokenTree]) -> (Vec<&[TokenTree]>, bool) {
     (args, trailing_comma)
 }
 
+fn capture_name(tokens: &[TokenTree], kind: &str) -> Option<String> {
+    let [
+        TokenTree::Punct(dollar),
+        TokenTree::Ident(name),
+        TokenTree::Punct(colon),
+        TokenTree::Ident(fragment),
+    ] = tokens
+    else {
+        return None;
+    };
+    (dollar.as_char() == '$' && colon.as_char() == ':' && fragment == kind)
+        .then(|| name.to_string())
+}
+
+fn is_literal(tokens: &[TokenTree]) -> bool {
+    // Non-string literals can be passive arguments (for example
+    // flags or counters) in a macro that also forwards file names.
+    matches!(tokens, [TokenTree::Literal(_)])
+        || matches!(tokens, [TokenTree::Ident(name)] if name == "true" || name == "false")
+        || matches!(tokens, [TokenTree::Punct(sign), TokenTree::Literal(_)] if sign.as_char() == '-')
+}
+
+// A single, unnested $( $name:ident => $fixture:literal ),+ list,
+// optionally with $(,)? and a single unnested $( ... )+ output body.
+fn repeated_pair(matcher: &[TokenTree], body: &Group) -> Option<(Matcher, TokenStream)> {
+    let [
+        TokenTree::Punct(dollar),
+        TokenTree::Group(pair),
+        TokenTree::Punct(comma),
+        TokenTree::Punct(plus),
+        trailing @ ..,
+    ] = matcher
+    else {
+        return None;
+    };
+    if dollar.as_char() != '$'
+        || pair.delimiter() != Delimiter::Parenthesis
+        || comma.as_char() != ','
+        || plus.as_char() != '+'
+    {
+        return None;
+    }
+    let optional_trailing_comma = match trailing {
+        [] => false,
+        [
+            TokenTree::Punct(dollar),
+            TokenTree::Group(comma),
+            TokenTree::Punct(question),
+        ] if dollar.as_char() == '$'
+            && comma.delimiter() == Delimiter::Parenthesis
+            && matches!(comma.stream().into_iter().collect::<Vec<_>>().as_slice(),
+                    [TokenTree::Punct(comma)] if comma.as_char() == ',')
+            && question.as_char() == '?' =>
+        {
+            true
+        }
+        _ => return None,
+    };
+    let pair = pair.stream().into_iter().collect::<Vec<_>>();
+    let (identifier, rest) = pair.split_at_checked(4)?;
+    let [TokenTree::Punct(eq), TokenTree::Punct(arrow), literal @ ..] = rest else {
+        return None;
+    };
+    if eq.as_char() != '=' || arrow.as_char() != '>' {
+        return None;
+    }
+    let identifier = capture_name(identifier, "ident")?;
+    let literal = capture_name(literal, "literal")?;
+    if identifier == literal {
+        return None;
+    }
+    let output = body.stream().into_iter().collect::<Vec<_>>();
+    let [
+        TokenTree::Punct(dollar),
+        TokenTree::Group(output),
+        TokenTree::Punct(plus),
+    ] = output.as_slice()
+    else {
+        return None;
+    };
+    if dollar.as_char() != '$'
+        || output.delimiter() != Delimiter::Parenthesis
+        || plus.as_char() != '+'
+    {
+        return None;
+    }
+    Some((
+        Matcher::RepeatedPair {
+            identifier,
+            literal,
+            optional_trailing_comma,
+        },
+        output.stream(),
+    ))
+}
+
 impl Rule {
-    fn parse(body: TokenStream) -> Option<Self> {
+    fn parse(body: TokenStream, guards: Vec<String>) -> Option<Self> {
         let tokens = body.into_iter().collect::<Vec<_>>();
         let [
             TokenTree::Group(matcher),
@@ -46,8 +158,7 @@ impl Rule {
         else {
             return None;
         };
-        // One arm, exact comma-separated literal captures, no repetitions
-        // or competing matcher choices.
+        // One arm, no competing matcher choices.
         if eq.as_char() != '='
             || arrow.as_char() != '>'
             || !(rest.is_empty()
@@ -56,57 +167,122 @@ impl Rule {
             return None;
         }
         let matcher = matcher.stream().into_iter().collect::<Vec<_>>();
+        if let Some((matcher, body)) = repeated_pair(&matcher, body) {
+            return Some(Self {
+                matcher,
+                body,
+                guards,
+            });
+        }
         let (args, trailing_comma) = arguments(&matcher);
         if args.len() > MAX_PARAMETERS {
             return None;
         }
         let mut parameters = Vec::new();
         for arg in args {
-            let [
-                TokenTree::Punct(dollar),
-                TokenTree::Ident(name),
-                TokenTree::Punct(colon),
-                TokenTree::Ident(fragment),
-            ] = arg
-            else {
-                return None;
-            };
-            if dollar.as_char() != '$' || colon.as_char() != ':' || fragment != "literal" {
-                return None;
-            }
-            let name = name.to_string();
+            let name = capture_name(arg, "literal")?;
             if parameters.contains(&name) {
                 return None;
             }
             parameters.push(name);
         }
         Some(Self {
-            parameters,
-            trailing_comma,
+            matcher: Matcher::Literals {
+                parameters,
+                trailing_comma,
+            },
             body: body.stream(),
+            guards,
         })
     }
 
     fn expand(&self, arguments_stream: TokenStream, remaining: &mut usize) -> Option<TokenStream> {
         let tokens = arguments_stream.into_iter().collect::<Vec<_>>();
         let (args, trailing_comma) = arguments(&tokens);
-        if args.len() != self.parameters.len() || trailing_comma != self.trailing_comma {
+        match &self.matcher {
+            Matcher::Literals {
+                parameters,
+                trailing_comma: expected_trailing,
+            } => {
+                if args.len() != parameters.len() || trailing_comma != *expected_trailing {
+                    return None;
+                }
+                let mut bindings = BTreeMap::new();
+                for (parameter, arg) in parameters.iter().zip(args) {
+                    if !is_literal(arg) {
+                        return None;
+                    }
+                    bindings.insert(parameter.as_str(), arg);
+                }
+                substitute(self.body.clone(), &bindings, remaining, MAX_GROUP_DEPTH)
+            }
+            Matcher::RepeatedPair {
+                identifier,
+                literal,
+                optional_trailing_comma,
+            } => {
+                if args.is_empty()
+                    || args.len() > MAX_REPEATED_PAIRS
+                    || (trailing_comma && !*optional_trailing_comma)
+                {
+                    return None;
+                }
+                let mut result = TokenStream::new();
+                for arg in args {
+                    let [
+                        name @ TokenTree::Ident(_),
+                        TokenTree::Punct(eq),
+                        TokenTree::Punct(arrow),
+                        value @ ..,
+                    ] = arg
+                    else {
+                        return None;
+                    };
+                    if eq.as_char() != '=' || arrow.as_char() != '>' || !is_literal(value) {
+                        return None;
+                    }
+                    let bindings = BTreeMap::from([
+                        (identifier.as_str(), std::slice::from_ref(name)),
+                        (literal.as_str(), value),
+                    ]);
+                    // Expand the entire list before publishing any paths. A
+                    // malformed later row or exhausted budget cannot leave a
+                    // partial speculative source closure.
+                    result.extend(substitute(
+                        self.body.clone(),
+                        &bindings,
+                        remaining,
+                        MAX_GROUP_DEPTH,
+                    )?);
+                }
+                Some(result)
+            }
+        }
+    }
+}
+
+// Conditional definitions can be used only when their invocation carries the
+// identical explicit cfg guard(s). No feature evaluation, transformed attrs,
+// or choice among unmatched/shadowed definitions is attempted.
+fn cfg_guards(mut prefix: &[TokenTree]) -> Option<Vec<String>> {
+    let mut guards = Vec::new();
+    while let [rest @ .., TokenTree::Punct(hash), TokenTree::Group(attr)] = prefix {
+        if hash.as_char() != '#' || attr.delimiter() != Delimiter::Bracket {
+            break;
+        }
+        let tokens = attr.stream().into_iter().collect::<Vec<_>>();
+        if !matches!(
+            tokens.as_slice(),
+            [TokenTree::Ident(name), TokenTree::Group(condition)]
+                if name == "cfg" && condition.delimiter() == Delimiter::Parenthesis
+        ) {
             return None;
         }
-        let mut bindings = BTreeMap::new();
-        for (parameter, arg) in self.parameters.iter().zip(args) {
-            // Non-string literals can be passive arguments (for example
-            // flags or counters) in a macro that also forwards file names.
-            if !matches!(arg, [TokenTree::Literal(_)])
-                && !matches!(arg, [TokenTree::Ident(name)] if name == "true" || name == "false")
-                && !matches!(arg, [TokenTree::Punct(sign), TokenTree::Literal(_)] if sign.as_char() == '-')
-            {
-                return None;
-            }
-            bindings.insert(parameter.as_str(), arg);
-        }
-        substitute(self.body.clone(), &bindings, remaining, MAX_GROUP_DEPTH)
+        guards.push(attr.stream().to_string());
+        prefix = rest;
     }
+    guards.reverse();
+    Some(guards)
 }
 
 fn substitute(
@@ -168,18 +344,8 @@ impl Walker {
                     TokenTree::Group(body),
                     ..,
                 ] if keyword == "macro_rules" && bang.as_char() == '!' => {
-                    // Conditional or transformed definitions have no verified
-                    // textual binding here. Never choose an older shadow.
-                    let attributed = matches!(
-                        &tokens[..index],
-                        [.., TokenTree::Punct(hash), TokenTree::Group(attr)]
-                            if hash.as_char() == '#' && attr.delimiter() == Delimiter::Bracket
-                    );
-                    let rule = if attributed {
-                        None
-                    } else {
-                        Rule::parse(body.stream())
-                    };
+                    let rule = cfg_guards(&tokens[..index])
+                        .and_then(|guards| Rule::parse(body.stream(), guards));
                     if let Some(scope) = self.scopes.last_mut() {
                         scope.insert(name.to_string(), rule);
                     }
@@ -202,6 +368,8 @@ impl Walker {
                             && self.active.len() < MAX_EXPANSION_DEPTH
                             && !self.active.contains(&name)
                             && let Some(rule) = rule
+                            && (rule.guards.is_empty()
+                                || cfg_guards(prefix).as_ref() == Some(&rule.guards))
                             && let Some(expanded) = rule.expand(args.stream(), &mut self.remaining)
                         {
                             self.active.push(name);
@@ -262,6 +430,29 @@ mod tests {
             scopes: Vec::new(),
             active: Vec::new(),
             remaining: 3,
+        }
+        .walk(tokens, &mut facts);
+        assert!(facts.references.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn literal_macro_include_repeated_pair_budget_does_not_publish_partial_rows()
+    -> anyhow::Result<()> {
+        let tokens: TokenStream = r#"
+            macro_rules! read {
+                ($($name:ident => $file:literal),+ $(,)?) => {
+                    $( fn $name() { include_str!(concat!("fixtures/", $file)); } )+
+                };
+            }
+            read!(first => "one", second => "two");
+        "#
+        .parse()
+        .map_err(|error| anyhow::anyhow!("fixture syntax: {error}"))?;
+        let mut facts = SourceFacts::default();
+        Walker {
+            scopes: Vec::new(),
+            active: Vec::new(),
+            remaining: 20,
         }
         .walk(tokens, &mut facts);
         assert!(facts.references.is_empty());

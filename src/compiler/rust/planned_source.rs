@@ -807,6 +807,105 @@ mod tests {
     }
 
     #[test]
+    fn literal_macro_include_guarded_repeated_pair_closure_selects_parent_relative_fixtures()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let source = root.join("src/lib.rs");
+        let fixtures = root.join("validation/fixtures");
+        std::fs::create_dir_all(source.parent().context("source parent")?)?;
+        std::fs::create_dir_all(&fixtures)?;
+        std::fs::write(
+            &source,
+            br#"
+            #[cfg(feature = "relief")]
+            macro_rules! cases {
+                ($($name:ident => $fixture:literal),+ $(,)?) => {
+                    $( #[test] fn $name() {
+                        assert!(!include_bytes!(concat!("../validation/fixtures/", $fixture)).is_empty());
+                    } )+
+                };
+            }
+            #[cfg(feature = "relief")]
+            cases! {
+                first => "first.step",
+                second => "second.step",
+                third => "third.step",
+            }
+            #[cfg(feature = "relief")]
+            cases!(without_trailing => "fourth.step");
+            const DIRECT: &[u8] = include_bytes!("../validation/fixtures/second.step");
+            "#,
+        )?;
+        let mut expected = BTreeSet::from([source.clone()]);
+        for name in ["first", "second", "third", "fourth", "unused"] {
+            let path = fixtures.join(format!("{name}.step"));
+            std::fs::write(&path, b"fixture")?;
+            if name != "unused" {
+                expected.insert(path);
+            }
+        }
+        let mut index = FactsIndex::new();
+        for _ in 0..2 {
+            let mut selected = BTreeSet::new();
+            capture(
+                &mut selected,
+                BTreeSet::from([source.clone()]),
+                &[],
+                &mut index,
+                None,
+            )?;
+            assert_eq!(selected, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn literal_macro_include_guarded_repeated_pair_rejects_unmatched_guards_and_partial_rows() {
+        let facts = source_facts(
+            br#"
+            #[cfg(feature = "relief")]
+            macro_rules! cases {
+                ($($name:ident => $fixture:literal),+ $(,)?) => {
+                    $( fn $name() { include_str!(concat!("fixtures/", $fixture)); } )+
+                };
+            }
+            #[cfg(feature = "relief")]
+            cases!(yes => "included");
+            cases!(unguarded => "unguarded");
+            #[cfg(feature = "other")]
+            cases!(other => "other");
+            #[cfg(feature = "relief")]
+            cases!(partial => "partial", unsupported => computed());
+            #[cfg(feature = "relief")]
+            cases!();
+            #[cfg(feature = "relief")]
+            cases!(invalid => "invalid",,);
+            #[cfg(feature = "relief")]
+            external::cases!(qualified => "qualified");
+            #[cfg(feature = "relief")]
+            #[other_attribute]
+            macro_rules! transformed {
+                ($($name:ident => $fixture:literal),+ $(,)?) => {
+                    $( fn $name() { include_str!(concat!("fixtures/", $fixture)); } )+
+                };
+            }
+            #[cfg(feature = "relief")]
+            transformed!(not_supported => "transformed");
+            "#,
+        );
+        let paths = facts.resolve(
+            Path::new("/pkg/lib.rs"),
+            &Environment::new(),
+            &mut crate::dist::pkg::RustSourceEnvironment::default(),
+        );
+        assert_eq!(
+            paths.into_keys().collect::<BTreeSet<_>>(),
+            BTreeSet::from([Path::new("/pkg/fixtures/included").to_path_buf()])
+        );
+    }
+
+    #[test]
     fn literal_macro_include_scope_does_not_guess_unsupported_bindings() {
         let facts = source_facts(
             br#"
