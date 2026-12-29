@@ -5753,7 +5753,7 @@ fn registry_source_fixture(root: &Path) -> Result<Vec<u8>> {
     let path = root.join("source.tar");
     let mut archive = tar::Builder::new(File::create_new(&path)?);
     for (name, bytes) in [
-        ("Cargo.toml", b"[package]\nname = \"leased-source\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[package.metadata.sccache-runtime]\npackages = [\"pkg-config\"]\n[lints.cargo]\nnon_kebab_case_features = \"deny\"\nunknown_lints = \"deny\"\nunused_dependencies = \"deny\"\n".as_slice()),
+        ("Cargo.toml", b"[package]\nname = \"leased-source\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[package.metadata.sccache-runtime]\npackages = [\"pkg-config\"]\n[lints.cargo]\nnon_kebab_case_features = \"deny\"\nunknown_lints = \"deny\"\nunused_dependencies = \"deny\"\n[lints.rust]\nunsafe_code = \"deny\"\n".as_slice()),
         ("src/lib.rs", b"mod nested; pub fn answer() -> u32 { nested::answer() }\n".as_slice()),
         ("src/nested.rs", b"pub fn answer() -> u32 { include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/answer.txt\")) }\n".as_slice()),
         ("build.rs", include_bytes!("fixtures/registry-leaf-probe-build.rs").as_slice()),
@@ -5809,7 +5809,7 @@ fn frontend_git_source(root: &Path) -> Result<(PathBuf, String, String)> {
     fs::create_dir_all(repo.join("src"))?;
     fs::write(
         repo.join("Cargo.toml"),
-        "[package]\nname='leased-git'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nleased-git-child={path='vendor/child'}\n[lints.cargo]\nunknown_lints='deny'\n",
+        "[package]\nname='leased-git'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nleased-git-child={path='vendor/child'}\n[lints.cargo]\nunknown_lints='deny'\n[lints.rust]\nunsafe_code='deny'\n",
     )?;
     fs::write(
         repo.join("src/lib.rs"),
@@ -6063,6 +6063,36 @@ fn native_local_preflight_needs_no_retention_session() -> Result<()> {
     Ok(())
 }
 
+fn verify_consumed_package_lint_arguments(log: &str) -> Result<()> {
+    for name in ["leased_source", "leased_git"] {
+        let marker = format!("\"--crate-name\", \"{name}\"");
+        let arguments = log
+            .lines()
+            .filter(|line| {
+                line.contains("TRACE native_command_arguments") && line.contains(&marker)
+            })
+            .collect::<Vec<_>>();
+        let first = arguments
+            .first()
+            .context("missing realized dependency compiler arguments")?;
+        for line in &arguments {
+            ensure!(
+                !line.contains("cargo::"),
+                "Cargo-only lint reached compiler: {line}"
+            );
+            ensure!(
+                line.contains("\"-D\", \"unsafe_code\""),
+                "ordinary Rust lint was removed: {line}"
+            );
+        }
+        eprintln!(
+            "consumed immutable package {name} realized argv ({} invocations): {first}",
+            arguments.len()
+        );
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires Linux FUSE, gzip and the existing isolated native worker fixture"]
 #[expect(
@@ -6184,7 +6214,9 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
             .map(|span| span.trace_id.clone())
             .collect::<std::collections::BTreeSet<_>>()
     };
-    for line in fs::read_to_string(root.join("node.log"))?
+    let node_log = fs::read_to_string(root.join("node.log"))?;
+    verify_consumed_package_lint_arguments(&node_log)?;
+    for line in node_log
         .lines()
         .filter(|line| line.contains("registry leaf:"))
         .take(32)
