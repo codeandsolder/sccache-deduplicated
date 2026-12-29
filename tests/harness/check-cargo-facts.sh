@@ -35,7 +35,12 @@ run_pass() {
   date -u +%FT%T.%NZ > "$FACT_CAPTURE/$name/start"
   printf '%s\n' "$mode" > "$FACT_CAPTURE/mode"
   timeout 45 "$FACT_SUBJECT" --native-rust -- "$@" --locked --toolchain nightly-2026-12-24 \
-    > "$FACT_CAPTURE/$name/package.out" 2> "$FACT_CAPTURE/$name/package.err"
+    > "$FACT_CAPTURE/$name/package.out" 2> "$FACT_CAPTURE/$name/package.err" || {
+    local rc=$?
+    printf 'Pinned Cargo %s failed: rc=%s\n' "$name" "$rc" >&2
+    tail -n 12 "$FACT_CAPTURE/$name/package.err" >&2
+    return "$rc"
+  }
   local q key
   for q in "$FACT_CAPTURE/current"/q.*; do
     if ! test -d "$q"; then [[ "$name" == *-tree ]] && break || exit 71; fi
@@ -101,6 +106,12 @@ version_out=$(grep -alF 'LLVM version:' "$FACT_CAPTURE"/cold-meta/*/out)
 cmp "$FACT_CAPTURE/admitted-vV" "$version_out"
 grep -aFl -- '--print=file-names' "$FACT_CAPTURE"/cold-meta/*/argv
 grep -aFl 'target_arch="' "$FACT_CAPTURE"/cold-meta/*/out
+for q in "$FACT_CAPTURE"/cold-meta/*/; do
+  printf 'cold query'
+  while IFS= read -r -d '' item; do printf ' %q' "$item"; done < "$q/argv"
+  printf '\nout, err and status SHA256:\n'
+  (cd "$q" && sha256sum out err status)
+done
 grep -F 'pinned Cargo compiler fact version: executed' "$FACT_CAPTURE/cold-meta/memo"
 grep -F 'pinned Cargo compiler fact print: executed' "$FACT_CAPTURE/cold-meta/memo"
 grep -F 'pinned Cargo compiler fact version: hit' "$FACT_CAPTURE/warm-meta/memo"

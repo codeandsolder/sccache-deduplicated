@@ -74,8 +74,16 @@ fn isolated_root_fixture(case: &str) -> Result<()> {
     let test = expose(&std::env::current_exe()?, "test")?;
     let subject = expose(executable::sccache(), "sccache")?;
     let status = Command::new("sudo")
-        .args(["-n", "unshare", "--mount", "--propagation", "private", "sh", "-ec"])
-        .arg("mount -t tmpfs -o mode=0755 tmpfs /run; mkdir /run/sccache-shared; umask 0027; mkdir /run/sccache-shared/toolchains; touch /run/sccache-shared/managed-rust-test; umask 022; mkdir -m 0755 /run/sccache-managed-ci-bin; install -o root -g root -m 0755 \"$1\" /run/sccache-managed-ci-bin/sccache; export NEXTEST_BIN_EXE_sccache=/run/sccache-managed-ci-bin/sccache; exec \"$2\" --exact \"$3\" --ignored --nocapture")
+        .args([
+            "-n",
+            "unshare",
+            "--mount",
+            "--propagation",
+            "private",
+            "sh",
+            "-ec",
+        ])
+        .arg(include_str!("private-managed-release.sh"))
         .arg("fixture")
         .arg(subject)
         .arg(test)
@@ -344,14 +352,22 @@ fn pinned_cargo_inspection_saturation_benchmark() -> Result<()> {
         .output()?;
     ensure!(
         output.status.success(),
-        "saturated Cargo facts: {}\n{}\n{}",
+        "saturated Cargo facts: {}\n{}\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
         fs::read_to_string(root.join("node.log"))
             .unwrap_or_default()
             .lines()
             .rev()
-            .take(6)
+            .take(8)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        fs::read_to_string(root.join("server.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("rejected:") || line.contains("failed:"))
+            .rev()
+            .take(4)
             .collect::<Vec<_>>()
             .join("\n")
     );
