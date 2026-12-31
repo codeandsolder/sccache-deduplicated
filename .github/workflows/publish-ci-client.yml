@@ -79,7 +79,7 @@ jobs:
     name: Stage checksum-pinned OpenWrt fixture
     needs: prepare
     if: needs.prepare.outputs.ready == 'true'
-    uses: ./.github/workflows/stage-openwrt-fixture.yml
+    uses: ./.github/workflows/stage-openwrt-fixture-job.yml
 
   release-platform-validation:
     name: Full release host and Windows validation
