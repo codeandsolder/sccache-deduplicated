@@ -3,7 +3,7 @@
 # supplied managed runtime. The minimal build image needs neither utility.
 set -euo pipefail
 [[ $# == 3 && -x "$1" && -x "$2" && ! -e "$3" ]] || {
-    echo 'Usage: test-native-nextest ABSOLUTE_SCCACHE_RUNTIME ABSOLUTE_0.9.154_CARGO_NEXTEST NEW_DIR' >&2
+    echo 'Usage: test-native-nextest ABSOLUTE_SCCACHE_RUNTIME ABSOLUTE_PINNED_CARGO_NEXTEST NEW_DIR' >&2
     exit 64
 }
 [[ ! -e /run/sccache-runtime-session ]] || { echo 'Run assertions on the host' >&2; exit 69; }
@@ -12,7 +12,12 @@ command -v readelf >/dev/null
 runtime=$(realpath -- "$1")
 nextest=$(realpath -- "$2")
 root=$(realpath -m -- "$3")
-printf '%s  %s\n' d1c67f6626b63822641e12cfd97a9b201ee2ae977c07c578f22ba3fb3585adbd "$nextest" | sha256sum --check --status
+case "$(stat -c '%s' "$nextest")" in
+    37198624) nextest_sha=d1c67f6626b63822641e12cfd97a9b201ee2ae977c07c578f22ba3fb3585adbd ;;
+    37417192) nextest_sha=c1b4fecaec9228283b03a6cfe5f5bb181fef93656519e965c363ebdcb61cc56b ;;
+    *) echo 'Unrecognized cargo-nextest ELF length' >&2; exit 65 ;;
+esac
+printf '%s  %s\n' "$nextest_sha" "$nextest" | sha256sum --check --status
 managed_cargo() {
     "$runtime" --project-dir "$PWD" --host-toolchain --leased-intermediates --report-actions -- bash -c '
         set -eu

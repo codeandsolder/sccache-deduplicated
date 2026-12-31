@@ -70,6 +70,7 @@ rg -qx -- '--doc' "$scratch/doctests"
 diff -u <(sed '1d; /^--lib$/,$d' "$scratch/compile") <(sed '1d; /^--doc$/d' "$scratch/doctests")
 rg -qx -- 'only' "$scratch/pr-smoke"
 rg -Fq 'test(=native_driver_wrapper_contracts)' "$scratch/pr-smoke"
+rg -Fq 'test(=rust_build::nextest::tests::exact_provider_elf_pairs_reject_tampering)' "$scratch/pr-smoke"
 rg -Fq 'test(=discovery::guarded_launcher_preserves_terminal_invocation_and_blocks_effects)' "$scratch/pr-smoke"
 rg -Fq 'test(=discovery::discovery_deadline_and_combined_capture_budget)' "$scratch/pr-smoke"
 rg -Fq 'test(=compiler::probe_memo::tests::mature_compiler_probe_contracts)' "$scratch/pr-smoke"

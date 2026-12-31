@@ -85,6 +85,7 @@ case "$tier" in
       discovery::guarded_launcher_preserves_terminal_invocation_and_blocks_effects
       discovery::guarded_launcher_follows_scripts_and_private_helper_pipelines
       native_driver_wrapper_contracts
+      rust_build::nextest::tests::exact_provider_elf_pairs_reject_tampering
       planned_clippy_executes_with_external_policy
       planned_docs_render_the_selected_same_name_target
       native_planned_literal_macro_includes_track_content

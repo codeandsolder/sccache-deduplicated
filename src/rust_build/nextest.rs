@@ -36,15 +36,25 @@ struct InventoryBuild {
     target_directory: PathBuf,
 }
 
-// The published ci-tools provider at 86399778 pins the upstream 0.9.154
-// x86_64 Linux archive (4168dffa…); this is its unmodified cargo-nextest ELF.
-const PROVIDER_SIZE: u64 = 37_198_624;
-const PROVIDER_SHA256: &str = "d1c67f6626b63822641e12cfd97a9b201ee2ae977c07c578f22ba3fb3585adbd";
+// Exact unmodified cargo-nextest ELFs from the published ci-tools providers.
+// 86399778 pins upstream 0.9.154 (archive 4168dffa…); 4bb53712 and
+// 47dc2e36 pin upstream 0.9.155 (archive 57a03a92…).
+const PROVIDER_ELFS: &[(u64, &str)] = &[
+    (
+        37_198_624,
+        "d1c67f6626b63822641e12cfd97a9b201ee2ae977c07c578f22ba3fb3585adbd",
+    ),
+    (
+        37_417_192,
+        "c1b4fecaec9228283b03a6cfe5f5bb181fef93656519e965c363ebdcb61cc56b",
+    ),
+];
 
-fn stage_runner(input: &Path, dir: &Path, expected_size: u64, digest: &str) -> Result<PathBuf> {
+fn stage_runner(input: &Path, dir: &Path, allowed: &[(u64, &str)]) -> Result<PathBuf> {
     let source = sccache_bounded_io::open_regular(input)?;
+    let expected_size = source.metadata()?.len();
     ensure!(
-        source.metadata()?.len() == expected_size,
+        allowed.iter().any(|(size, _)| *size == expected_size),
         "unexpected provider cargo-nextest length"
     );
     let mut source = io::BufReader::with_capacity(64 * 1024, source);
@@ -67,9 +77,12 @@ fn stage_runner(input: &Path, dir: &Path, expected_size: u64, digest: &str) -> R
         output.write_all(bytes)?;
         source.consume(count);
     }
+    let digest = crate::build_runtime::sha256_hex(&sha.finalize().into());
     ensure!(
         total == expected_size
-            && crate::build_runtime::sha256_hex(&sha.finalize().into()) == digest,
+            && allowed
+                .iter()
+                .any(|(size, hash)| *size == total && *hash == digest),
         "provider cargo-nextest does not match the pinned official ELF"
     );
     output.set_permissions(fs::Permissions::from_mode(0o500))?;
@@ -79,12 +92,7 @@ fn stage_runner(input: &Path, dir: &Path, expected_size: u64, digest: &str) -> R
 fn runner(dir: &Path) -> Result<Command> {
     let path = which::which("cargo-nextest")
         .context("managed Nextest requires the provider's pinned cargo-nextest on PATH")?;
-    Ok(Command::new(stage_runner(
-        &path,
-        dir,
-        PROVIDER_SIZE,
-        PROVIDER_SHA256,
-    )?))
+    Ok(Command::new(stage_runner(&path, dir, PROVIDER_ELFS)?))
 }
 
 fn status(command: &mut Command) -> Result<i32> {
@@ -470,14 +478,97 @@ mod tests {
         let wrong = tempfile::tempdir_in(&root)?;
         let good = tempfile::tempdir_in(&root)?;
         let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        assert!(stage_runner(&source, wrong.path(), 3, PROVIDER_SHA256).is_err());
+        let other_digest = "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282";
+        // An unknown digest is rejected even when its length is recognized;
+        // the right digest for a different length is not sufficient either.
+        assert!(stage_runner(&source, wrong.path(), &[(3, other_digest), (4, digest)]).is_err());
         assert_eq!(
             fs::metadata(wrong.path().join("cargo-nextest"))?.mode() & 0o111,
             0
         );
-        let path = stage_runner(&source, good.path(), 3, digest)?;
+        // Distinct accepted identities of equal length must both work.
+        let path = stage_runner(&source, good.path(), &[(3, other_digest), (3, digest)])?;
         fs::write(&source, b"xyz")?;
         assert_eq!(fs::read(path)?, b"abc");
+        let second = tempfile::tempdir_in(&root)?;
+        let second_path = stage_runner(&source, second.path(), &[(3, digest), (3, other_digest)])?;
+        assert_eq!(fs::read(second_path)?, b"xyz");
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "requires an official pinned Linux Nextest ELF"]
+    fn exact_provider_elf_pairs_reject_tampering() -> Result<()> {
+        let mut inputs = match (
+            env::var_os("SCCACHE_TEST_NEXTEST_154"),
+            env::var_os("SCCACHE_TEST_NEXTEST_155"),
+        ) {
+            (Some(old), Some(new)) => {
+                vec![(Some(0), PathBuf::from(old)), (Some(1), PathBuf::from(new))]
+            }
+            (None, None) => Vec::new(),
+            _ => bail!("supply both official Nextest ELF paths"),
+        };
+        // A hosted pin-only update must exercise the actual executable its
+        // workflow installed, even when no historical fixture is available.
+        if env::var_os("SCCACHE_TEST_NEXTEST_HOSTED").as_deref() == Some(OsStr::new("1")) {
+            inputs.push((
+                None,
+                which::which("cargo-nextest").context("missing hosted CI cargo-nextest")?,
+            ));
+        }
+        ensure!(!inputs.is_empty(), "no official Nextest ELF supplied");
+        for (expected, input) in inputs {
+            let root = tempfile::tempdir()?;
+            let good = tempfile::tempdir_in(&root)?;
+            let staged = stage_runner(&input, good.path(), PROVIDER_ELFS)?;
+            let bytes = fs::read(&staged)?;
+            let size = u64::try_from(bytes.len())?;
+            let digest = crate::build_runtime::sha256_hex(&Sha256::digest(&bytes).into());
+            let index = PROVIDER_ELFS
+                .iter()
+                .position(|(length, hash)| *length == size && *hash == digest)
+                .context("staged Nextest identity is not pinned")?;
+            if let Some(expected) = expected {
+                assert_eq!(index, expected);
+            }
+            let version = ["0.9.154", "0.9.155"]
+                .get(index)
+                .context("missing fixture version")?;
+            let output = Command::new(staged)
+                .args(["nextest", "--version"])
+                .output()?;
+            assert!(output.status.success());
+            let stdout = std::str::from_utf8(&output.stdout)?;
+            assert!(stdout.starts_with(&format!("cargo-nextest {version} ")));
+
+            let wrong_digest = PROVIDER_ELFS
+                .iter()
+                .find_map(|(_, hash)| (*hash != digest).then_some(*hash))
+                .context("missing independent provider digest")?;
+            let wrong = tempfile::tempdir_in(&root)?;
+            assert!(stage_runner(&input, wrong.path(), &[(size, wrong_digest)]).is_err());
+            assert_eq!(
+                fs::metadata(wrong.path().join("cargo-nextest"))?.mode() & 0o111,
+                0
+            );
+
+            let damaged = root.path().join("modified-elf");
+            fs::copy(&input, &damaged)?;
+            fs::set_permissions(&damaged, fs::Permissions::from_mode(0o600))?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&damaged)?
+                .write_all(&[0])?;
+            assert_eq!(fs::metadata(&damaged)?.len(), size);
+            let bad = tempfile::tempdir_in(&root)?;
+            assert!(stage_runner(&damaged, bad.path(), PROVIDER_ELFS).is_err());
+            assert_eq!(
+                fs::metadata(bad.path().join("cargo-nextest"))?.mode() & 0o111,
+                0
+            );
+        }
         Ok(())
     }
 
