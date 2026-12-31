@@ -1,0 +1,108 @@
+name: Verified OpenWrt fixture archive
+on:
+  workflow_call:
+    inputs:
+      archive_run:
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  archive:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    env:
+      ARCHIVE_RUN: ${{ inputs.archive_run }}
+    steps:
+      # Release fixture policy is always the calling workflow revision, just
+      # as release-final checks out that revision in .release-policy.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Restore pinned OpenWrt archive
+        id: openwrt_archive
+        if: env.ARCHIVE_RUN == ''
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/wave7-toolchain-archive
+          key: openwrt-wrapper-archive-v1-${{ hashFiles('scripts/ci-prepare-openwrt-wrapper.sh') }}
+      - name: Validate explicitly selected fixture staging receipt
+        if: env.ARCHIVE_RUN != ''
+        id: prior
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$ARCHIVE_RUN" =~ ^[0-9]+$ ]]
+          workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/stage-openwrt-fixture.yml" --jq .id)
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARCHIVE_RUN")
+          artifacts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARCHIVE_RUN/artifacts?per_page=100")
+          source scripts/ci-prepare-openwrt-wrapper.sh
+          selected=$(select_prior_fixture_artifact "$GITHUB_REPOSITORY" "$workflow" "$ARCHIVE_RUN" "$run" "$artifacts")
+          head=$(jq -er .head_sha <<<"$run")
+          artifact=$(jq -er .id <<<"$selected")
+          echo "Fixture staging run $ARCHIVE_RUN source $head artifact $artifact"
+          jq -r '.digest, .size_in_bytes' <<<"$selected"
+          echo "artifact_id=$artifact" >> "$GITHUB_OUTPUT"
+      - name: Download exact prior verified fixture archive
+        if: env.ARCHIVE_RUN != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ steps.prior.outputs.artifact_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.archive_run }}
+          path: ${{ runner.temp }}/wave7-toolchain-archive
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Stage and independently verify pinned archive
+        id: staged
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/wave7-staged-archive"
+          cache="$RUNNER_TEMP/wave7-toolchain-archive"
+          if [[ -n "$ARCHIVE_RUN" ]]; then
+            # The prior-run archive is still untrusted. Reverify the literal
+            # official SHA-256, with no network fallback, before saving it.
+            [[ $(find "$cache" -mindepth 1 -maxdepth 1 | wc -l) == 1 ]]
+            [[ $(find "$cache" -mindepth 1 -maxdepth 1 -type f | wc -l) == 1 ]]
+            bash scripts/ci-prepare-openwrt-wrapper.sh --stage-from-cache "$stage" "$cache"
+          else
+            bash scripts/ci-prepare-openwrt-wrapper.sh --stage-archive "$stage" "$cache"
+          fi
+          [[ $(find "$stage" -mindepth 1 -maxdepth 1 | wc -l) == 1 ]]
+          [[ $(find "$stage" -mindepth 1 -maxdepth 1 -type f | wc -l) == 1 ]]
+          sha256sum "$stage/"*
+          # Save only one exact byte-identical verified archive. A cache
+          # restoration error or extraneous file is never saved as trusted.
+          archive=$(basename -- "$stage/"*)
+          if [[ -d "$cache" && ! -L "$cache" &&
+                $(find "$cache" -mindepth 1 -maxdepth 1 | wc -l) == 1 &&
+                -f "$cache/$archive" && ! -L "$cache/$archive" ]] &&
+                cmp -s "$stage/$archive" "$cache/$archive"; then
+            echo "cache_ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save verified pinned OpenWrt archive
+        if: steps.staged.outputs.cache_ready == 'true' && steps.openwrt_archive.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/wave7-toolchain-archive
+          key: openwrt-wrapper-archive-v1-${{ hashFiles('scripts/ci-prepare-openwrt-wrapper.sh') }}
+      - name: Preserve verified archive for final fixture
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-openwrt-wrapper-archive
+          path: ${{ runner.temp }}/wave7-staged-archive/
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 2

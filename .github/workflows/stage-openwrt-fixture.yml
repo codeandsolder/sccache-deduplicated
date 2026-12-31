@@ -1,0 +1,32 @@
+name: Stage pinned OpenWrt fixture
+on:
+  workflow_dispatch:
+    inputs:
+      archive_run:
+        description: Optional successful same-repository fixture staging run to seed the main cache
+        required: false
+        default: ""
+        type: string
+  pull_request:
+    paths:
+      - .github/workflows/stage-openwrt-fixture.yml
+      - .github/workflows/stage-openwrt-fixture-job.yml
+      - .github/workflows/linux-tests.yml
+      - .github/workflows/publish-ci-client.yml
+      - scripts/ci-prepare-openwrt-wrapper.sh
+      - scripts/test-ci-prepare-openwrt-wrapper.sh
+
+concurrency:
+  # Cancel superseded PR revisions without cancelling reusable release jobs.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  archive:
+    uses: ./.github/workflows/stage-openwrt-fixture-job.yml
+    with:
+      archive_run: ${{ github.event_name == 'workflow_dispatch' && inputs.archive_run || '' }}
