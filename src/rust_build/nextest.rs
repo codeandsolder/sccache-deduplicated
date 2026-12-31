@@ -496,20 +496,46 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
-    #[ignore = "requires both official pinned Nextest ELFs"]
+    #[ignore = "requires an official pinned Linux Nextest ELF"]
     fn exact_provider_elf_pairs_reject_tampering() -> Result<()> {
-        for (index, (variable, version)) in [
-            ("SCCACHE_TEST_NEXTEST_154", "0.9.154"),
-            ("SCCACHE_TEST_NEXTEST_155", "0.9.155"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let input = PathBuf::from(env::var_os(variable).context(*variable)?);
+        let mut inputs = match (
+            env::var_os("SCCACHE_TEST_NEXTEST_154"),
+            env::var_os("SCCACHE_TEST_NEXTEST_155"),
+        ) {
+            (Some(old), Some(new)) => {
+                vec![(Some(0), PathBuf::from(old)), (Some(1), PathBuf::from(new))]
+            }
+            (None, None) => Vec::new(),
+            _ => bail!("supply both official Nextest ELF paths"),
+        };
+        // A hosted pin-only update must exercise the actual executable its
+        // workflow installed, even when no historical fixture is available.
+        if env::var_os("SCCACHE_TEST_NEXTEST_HOSTED").as_deref() == Some(OsStr::new("1")) {
+            inputs.push((
+                None,
+                which::which("cargo-nextest").context("missing hosted CI cargo-nextest")?,
+            ));
+        }
+        ensure!(!inputs.is_empty(), "no official Nextest ELF supplied");
+        for (expected, input) in inputs {
             let root = tempfile::tempdir()?;
             let good = tempfile::tempdir_in(&root)?;
             let staged = stage_runner(&input, good.path(), PROVIDER_ELFS)?;
+            let bytes = fs::read(&staged)?;
+            let size = u64::try_from(bytes.len())?;
+            let digest = crate::build_runtime::sha256_hex(&Sha256::digest(&bytes).into());
+            let index = PROVIDER_ELFS
+                .iter()
+                .position(|(length, hash)| *length == size && *hash == digest)
+                .context("staged Nextest identity is not pinned")?;
+            if let Some(expected) = expected {
+                assert_eq!(index, expected);
+            }
+            let version = ["0.9.154", "0.9.155"]
+                .get(index)
+                .context("missing fixture version")?;
             let output = Command::new(staged)
                 .args(["nextest", "--version"])
                 .output()?;
@@ -517,8 +543,10 @@ mod tests {
             let stdout = std::str::from_utf8(&output.stdout)?;
             assert!(stdout.starts_with(&format!("cargo-nextest {version} ")));
 
-            let (size, _) = PROVIDER_ELFS[index];
-            let (_, wrong_digest) = PROVIDER_ELFS[1 - index];
+            let wrong_digest = PROVIDER_ELFS
+                .iter()
+                .find_map(|(_, hash)| (*hash != digest).then_some(*hash))
+                .context("missing independent provider digest")?;
             let wrong = tempfile::tempdir_in(&root)?;
             assert!(stage_runner(&input, wrong.path(), &[(size, wrong_digest)]).is_err());
             assert_eq!(

@@ -211,6 +211,7 @@ jobs:
           SOURCE_REF: ${{ inputs.ref }}
           TEST_BINARY: ${{ inputs.test_binary }}
           TEST_FILTER: ${{ inputs.test_filter }}
+          SCCACHE_TEST_NEXTEST_HOSTED: "1"
         run: |
           set -euo pipefail
           if [[ "$TEST_TIER" == release-* ]]; then
