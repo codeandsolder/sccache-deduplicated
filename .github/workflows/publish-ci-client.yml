@@ -73,18 +73,26 @@ jobs:
           done
           echo "run=$RESUME_RUN" >> "$GITHUB_OUTPUT"
 
-  release-platform-validation:
-    name: Full release host and Windows validation
+  # Resolve the official fixture before expensive release builds. The final
+  # smoke independently verifies the same-run staged archive again.
+  openwrt-fixture:
+    name: Stage checksum-pinned OpenWrt fixture
     needs: prepare
     if: needs.prepare.outputs.ready == 'true'
+    uses: ./.github/workflows/stage-openwrt-fixture.yml
+
+  release-platform-validation:
+    name: Full release host and Windows validation
+    needs: [prepare, openwrt-fixture]
+    if: needs.prepare.outputs.ready == 'true' && needs.openwrt-fixture.result == 'success'
     uses: ./.github/workflows/release-platform-validation.yml
     with:
       ref: ${{ needs.prepare.outputs.sha }}
 
   release-tests:
     name: Full release integration tests
-    needs: [prepare, test-build]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.test-build.result == 'success' || (inputs.resume_run != '' && needs.test-build.result == 'skipped')) }}
+    needs: [prepare, test-build, openwrt-fixture]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.openwrt-fixture.result == 'success' && (needs.test-build.result == 'success' || (inputs.resume_run != '' && needs.test-build.result == 'skipped')) }}
     permissions:
       contents: read
       actions: read
@@ -96,8 +104,8 @@ jobs:
 
   release-final-tests:
     name: Embedded dashboard and final executable smoke
-    needs: [prepare, test-build, package]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.package.result == 'success' && (needs.test-build.result == 'success' || (inputs.resume_run != '' && needs.test-build.result == 'skipped')) }}
+    needs: [prepare, test-build, package, openwrt-fixture]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.openwrt-fixture.result == 'success' && needs.package.result == 'success' && (needs.test-build.result == 'success' || (inputs.resume_run != '' && needs.test-build.result == 'skipped')) }}
     permissions:
       contents: read
       actions: read
@@ -108,8 +116,8 @@ jobs:
       artifact_run: ${{ needs.prepare.outputs.artifact_run }}
 
   btls-native:
-    needs: prepare
-    if: needs.prepare.outputs.ready == 'true' && inputs.resume_run == ''
+    needs: [prepare, openwrt-fixture]
+    if: needs.prepare.outputs.ready == 'true' && needs.openwrt-fixture.result == 'success' && inputs.resume_run == ''
     # Keep the native package on the same minimum glibc ABI as its consumers.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -429,8 +437,8 @@ jobs:
         with: *native_binary_artifact
 
   dashboard-assets:
-    needs: prepare
-    if: needs.prepare.outputs.ready == 'true' && inputs.resume_run == ''
+    needs: [prepare, openwrt-fixture]
+    if: needs.prepare.outputs.ready == 'true' && needs.openwrt-fixture.result == 'success' && inputs.resume_run == ''
     # 24.04 ships GLIBC 2.39; the oldest managed host must stay compatible.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -528,8 +536,8 @@ jobs:
         with: *dashboard_assets_artifact
 
   package:
-    needs: [prepare, build, dashboard-assets]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && (inputs.resume_run != '' || (needs.build.result == 'success' && needs.dashboard-assets.result == 'success')) }}
+    needs: [prepare, build, dashboard-assets, openwrt-fixture]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.openwrt-fixture.result == 'success' && (inputs.resume_run != '' || (needs.build.result == 'success' && needs.dashboard-assets.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

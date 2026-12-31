@@ -169,38 +169,46 @@ jobs:
       - name: Verify pinned OpenWrt fixture transfer contract
         if: inputs.tier == 'routine'
         run: scripts/test-ci-prepare-openwrt-wrapper.sh
-      - name: Restore pinned OpenWrt archive
-        if: inputs.tier == 'release-final' || (github.event_name == 'workflow_dispatch' && inputs.test_binary == 'native_dist' && contains(inputs.test_filter, 'native_wave7_cross_compiler_contract'))
+      - name: Download independently staged pinned OpenWrt archive
+        if: inputs.tier == 'release-final'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verified-openwrt-wrapper-archive
+          path: ${{ runner.temp }}/wave7-staged-archive
+          digest-mismatch: error
+      - name: Restore pinned OpenWrt archive for focused tests
+        if: github.event_name == 'workflow_dispatch' && inputs.test_binary == 'native_dist' && contains(inputs.test_filter, 'native_wave7_cross_compiler_contract')
         id: openwrt_archive
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/wave7-toolchain-archive
-          # The exact provisioning script includes the authoritative archive
-          # digest. No prefix fallback and no trust in restored bytes.
-          key: openwrt-wrapper-archive-v1-${{ hashFiles('scripts/ci-prepare-openwrt-wrapper.sh', '.release-policy/scripts/ci-prepare-openwrt-wrapper.sh') }}
+          key: openwrt-wrapper-archive-v1-${{ hashFiles('scripts/ci-prepare-openwrt-wrapper.sh') }}
       - name: Provision pinned OpenWrt wrapper qualification fixture
         if: inputs.tier == 'release-final' || (github.event_name == 'workflow_dispatch' && inputs.test_binary == 'native_dist' && contains(inputs.test_filter, 'native_wave7_cross_compiler_contract'))
         id: openwrt_fixture
         shell: bash
+        env:
+          TEST_TIER: ${{ inputs.tier || 'focused' }}
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/wave7-compiler-fixture"
-          cache="$RUNNER_TEMP/wave7-toolchain-archive"
-          if [[ -d .release-policy ]]; then
-            bash .release-policy/scripts/ci-prepare-openwrt-wrapper.sh "$fixture" "$cache"
+          if [[ "$TEST_TIER" == release-final ]]; then
+            # Rehash the staged archive using the exact qualification policy.
+            # Missing/corrupt staging fails closed, without another download.
+            bash .release-policy/scripts/ci-prepare-openwrt-wrapper.sh --from-staged "$fixture" "$RUNNER_TEMP/wave7-staged-archive"
           else
-            bash scripts/ci-prepare-openwrt-wrapper.sh "$fixture" "$cache"
+            bash scripts/ci-prepare-openwrt-wrapper.sh "$fixture" "$RUNNER_TEMP/wave7-toolchain-archive"
           fi
           echo "TEST_CROSS_GCC_WRAPPER=$fixture/wave7-gcc" >> "$GITHUB_ENV"
           echo "TEST_CROSS_GCC_STAGING=$fixture/staging" >> "$GITHUB_ENV"
-      - name: Save verified pinned OpenWrt archive
-        if: steps.openwrt_fixture.outcome == 'success' && steps.openwrt_archive.outputs.cache-hit != 'true'
+      - name: Save verified pinned OpenWrt archive for focused tests
+        if: inputs.tier != 'release-final' && steps.openwrt_fixture.outcome == 'success' && steps.openwrt_archive.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/wave7-toolchain-archive
-          key: openwrt-wrapper-archive-v1-${{ hashFiles('scripts/ci-prepare-openwrt-wrapper.sh', '.release-policy/scripts/ci-prepare-openwrt-wrapper.sh') }}
+          key: openwrt-wrapper-archive-v1-${{ hashFiles('scripts/ci-prepare-openwrt-wrapper.sh') }}
 
       - name: Provision Clang 23 PCH writer qualification fixture
         if: inputs.tier == 'release-core' || (github.event_name == 'workflow_dispatch' && inputs.test_binary == 'native_dist' && contains(inputs.test_filter, 'native_staged_relocatable_pch_coordinates'))
