@@ -166,19 +166,41 @@ jobs:
       - name: Verify test runner environment isolation
         if: inputs.tier == 'routine'
         run: scripts/test-ci-linux-test-suite.sh
+      - name: Verify pinned OpenWrt fixture transfer contract
+        if: inputs.tier == 'routine'
+        run: scripts/test-ci-prepare-openwrt-wrapper.sh
+      - name: Restore pinned OpenWrt archive
+        if: inputs.tier == 'release-final' || (github.event_name == 'workflow_dispatch' && inputs.test_binary == 'native_dist' && contains(inputs.test_filter, 'native_wave7_cross_compiler_contract'))
+        id: openwrt_archive
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/wave7-toolchain-archive
+          # The exact provisioning script includes the authoritative archive
+          # digest. No prefix fallback and no trust in restored bytes.
+          key: openwrt-wrapper-archive-v1-${{ hashFiles('scripts/ci-prepare-openwrt-wrapper.sh', '.release-policy/scripts/ci-prepare-openwrt-wrapper.sh') }}
       - name: Provision pinned OpenWrt wrapper qualification fixture
         if: inputs.tier == 'release-final' || (github.event_name == 'workflow_dispatch' && inputs.test_binary == 'native_dist' && contains(inputs.test_filter, 'native_wave7_cross_compiler_contract'))
+        id: openwrt_fixture
         shell: bash
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/wave7-compiler-fixture"
+          cache="$RUNNER_TEMP/wave7-toolchain-archive"
           if [[ -d .release-policy ]]; then
-            bash .release-policy/scripts/ci-prepare-openwrt-wrapper.sh "$fixture"
+            bash .release-policy/scripts/ci-prepare-openwrt-wrapper.sh "$fixture" "$cache"
           else
-            bash scripts/ci-prepare-openwrt-wrapper.sh "$fixture"
+            bash scripts/ci-prepare-openwrt-wrapper.sh "$fixture" "$cache"
           fi
           echo "TEST_CROSS_GCC_WRAPPER=$fixture/wave7-gcc" >> "$GITHUB_ENV"
           echo "TEST_CROSS_GCC_STAGING=$fixture/staging" >> "$GITHUB_ENV"
+      - name: Save verified pinned OpenWrt archive
+        if: steps.openwrt_fixture.outcome == 'success' && steps.openwrt_archive.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/wave7-toolchain-archive
+          key: openwrt-wrapper-archive-v1-${{ hashFiles('scripts/ci-prepare-openwrt-wrapper.sh', '.release-policy/scripts/ci-prepare-openwrt-wrapper.sh') }}
 
       - name: Provision Clang 23 PCH writer qualification fixture
         if: inputs.tier == 'release-core' || (github.event_name == 'workflow_dispatch' && inputs.test_binary == 'native_dist' && contains(inputs.test_filter, 'native_staged_relocatable_pch_coordinates'))
