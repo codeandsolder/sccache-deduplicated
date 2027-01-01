@@ -8,7 +8,7 @@ use crate::{
         NativeStage,
     },
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -57,7 +57,8 @@ impl CompileLimits {
             Phase::HashInputs
             | Phase::RunDistributed
             | Phase::CompilerQuery
-            | Phase::WaitForProducer => self.execution_timeout_secs,
+            | Phase::WaitForProducer
+            | Phase::ExecutorAdmission => self.execution_timeout_secs,
             _ => self.phase_timeout_secs,
         })
     }
@@ -87,6 +88,9 @@ pub enum Phase {
     SendReply,
     PreparationAdmission,
     CompilerReturn,
+    // Parent daemon phases; do not infer them from a child compiler trace.
+    ExecutorAdmission,
+    ExecutorStartup,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +126,8 @@ impl Phase {
             Self::SendReply => "send_reply",
             Self::PreparationAdmission => "preparation_admission",
             Self::CompilerReturn => "compiler_return",
+            Self::ExecutorAdmission => "executor_admission",
+            Self::ExecutorStartup => "executor_startup",
         }
     }
 }
@@ -743,6 +749,8 @@ struct State {
     worker_id: Option<crate::build_runtime::PeerId>,
     history: TraceHistory,
     remote_history: Option<TraceHistory>,
+    // A private executor has its own phase numbering, starting at zero.
+    executor_sequence_base: Option<u64>,
     terminal: TerminalEvidence,
 }
 
@@ -796,6 +804,7 @@ impl Activity {
                 worker_id: None,
                 history: TraceHistory::new(),
                 remote_history: None,
+                executor_sequence_base: None,
                 terminal: TerminalEvidence::default(),
             }),
         }
@@ -905,6 +914,19 @@ impl Activity {
             "compile observation identity mismatch"
         );
         ensure!(sample.trace.valid(), "invalid compile trace history");
+        // Parent executor phases belong to the daemon, never to an
+        // externally observed caller or the private compiler child.
+        let parent_phase =
+            |phase| matches!(phase, Phase::ExecutorAdmission | Phase::ExecutorStartup);
+        ensure!(
+            !parent_phase(sample.phase)
+                && sample
+                    .trace
+                    .transitions
+                    .iter()
+                    .all(|transition| !parent_phase(transition.phase)),
+            "unexpected parent executor phase in compile observation"
+        );
         let now = Instant::now();
         let age = Duration::from_millis(sample.phase_age_ms).min(now.duration_since(self.started));
         let changed = now - age;
@@ -939,7 +961,27 @@ impl Activity {
                 "inconsistent remote trace history"
             );
         }
-        match sample.phase_sequence.cmp(&state.sequence) {
+        // The daemon may already have published admission and startup phases.
+        // Rebase the first authenticated executor observation once; preserve
+        // monotonic child sequence validation on all following observations.
+        let executor_sequence_base = if self.owner == CompileOwner::Daemon
+            && state.phase == Phase::ExecutorStartup
+            && state.remote_history.is_none()
+        {
+            Some(
+                state
+                    .sequence
+                    .checked_add(1)
+                    .context("executor phase sequence overflow")?,
+            )
+        } else {
+            state.executor_sequence_base
+        };
+        let sequence = sample
+            .phase_sequence
+            .checked_add(executor_sequence_base.unwrap_or(0))
+            .context("executor phase sequence overflow")?;
+        match sequence.cmp(&state.sequence) {
             std::cmp::Ordering::Less => anyhow::bail!("out-of-order namespace compile observation"),
             std::cmp::Ordering::Equal => {
                 ensure!(
@@ -949,11 +991,12 @@ impl Activity {
                 state.changed = state.changed.min(changed);
             }
             std::cmp::Ordering::Greater => {
-                state.sequence = sample.phase_sequence;
+                state.sequence = sequence;
                 state.phase = sample.phase;
                 state.changed = changed;
             }
         }
+        state.executor_sequence_base = executor_sequence_base;
         state.observed = Some(now);
         state.output = sample.output;
         state.waiting_for_jobserver = sample.waiting_for_jobserver;
@@ -1208,6 +1251,13 @@ impl CompileActivity {
             Some(format!(
                 "compile request {} cancellation requested during {:?}; outcome unknown",
                 snapshot.id, snapshot.phase
+            ))
+        } else if snapshot.phase == Phase::ExecutorAdmission
+            && Duration::from_millis(snapshot.elapsed_ms) >= limits.budget(snapshot.phase)
+        {
+            Some(format!(
+                "compile request {} exceeded its ExecutorAdmission deadline after {} ms; outcome unknown",
+                snapshot.id, snapshot.elapsed_ms
             ))
         } else if Duration::from_millis(snapshot.phase_age_ms) >= limits.budget(snapshot.phase) {
             Some(format!(
@@ -2326,4 +2376,112 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod executor_admission_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn executor_admission_remaps_child_sequence_and_preserves_deadlines() -> Result<()> {
+        let identity = CompileIdentity {
+            client_pid: 123,
+            exe: "/usr/bin/rustc".into(),
+            cwd: "/build".into(),
+        };
+        let parent = Activity::new("admission".into(), &identity, CompileOwner::Daemon);
+        let limits = CompileLimits {
+            phase_timeout_secs: 10,
+            execution_timeout_secs: 60,
+        };
+        tokio::time::advance(Duration::from_secs(8)).await;
+        parent.phase(Phase::ExecutorAdmission);
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert!(parent.snapshot().deadline_error(limits).is_none());
+        parent.phase(Phase::ExecutorStartup);
+        assert!(parent.snapshot().deadline_error(limits).is_none());
+        let child = Activity::new(parent.id.clone(), &identity, CompileOwner::Daemon);
+        tokio::time::advance(Duration::from_secs(6)).await;
+        parent.observe_executor(child.snapshot())?;
+        let initial = parent.snapshot();
+        assert_eq!(initial.phase, Phase::DetectCompiler);
+        assert_eq!(initial.phase_age_ms, 6000);
+        // New parent sequence never makes a genuine first child sample stale.
+        assert_eq!(initial.phase_sequence, 3);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let mut heartbeat = child.snapshot();
+        heartbeat.phase_age_ms = 0;
+        parent.observe_executor(heartbeat)?;
+        assert!(parent.snapshot().deadline_error(limits).is_some());
+        child.phase(Phase::RunDistributed);
+        parent.observe_executor(child.snapshot())?;
+        let advanced = parent.snapshot();
+        assert_eq!(advanced.phase_sequence, initial.phase_sequence + 1);
+        assert_eq!(advanced.phase, Phase::RunDistributed);
+        assert!(advanced.deadline_error(limits).is_none());
+        let mut spoofed = child.snapshot();
+        spoofed.phase = Phase::ExecutorAdmission;
+        assert!(parent.observe_executor(spoofed).is_err());
+        let mut stale = child.snapshot();
+        stale.phase_sequence = 0;
+        assert!(parent.observe_executor(stale).is_err());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn executor_admission_budget_is_anchored_to_acceptance() {
+        let identity = CompileIdentity {
+            client_pid: 123,
+            exe: "/usr/bin/rustc".into(),
+            cwd: "/build".into(),
+        };
+        let activity = Activity::new("queued".into(), &identity, CompileOwner::Daemon);
+        let limits = CompileLimits {
+            phase_timeout_secs: 10,
+            execution_timeout_secs: 60,
+        };
+        tokio::time::advance(Duration::from_secs(8)).await;
+        activity.phase(Phase::ExecutorAdmission);
+        tokio::time::advance(Duration::from_secs(51)).await;
+        assert!(activity.snapshot().deadline_error(limits).is_none());
+        activity.phase(Phase::ExecutorAdmission); // heartbeat cannot refresh queue age
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(activity.snapshot().deadline_error(limits).is_some());
+        assert_eq!(activity.snapshot().phase_age_ms, 52_000);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn parent_executor_spans_preserve_abandoned_queue_and_do_not_double_count() {
+    // Use fixed timestamps independently of Tokio's paused monotonic clock.
+    let context = TraceContext::request("admission-trace");
+    let mut parent = TraceHistory::new();
+    parent.start = 100;
+    parent.elapsed = 1000;
+    parent.transition(Phase::ExecutorAdmission, None, 0);
+    parent.interval(IntervalKind::JobserverWait, 0, 1000);
+    let mut abandoned = Vec::new();
+    append_request_spans(&parent, None, context, 100, 1100, &mut abandoned);
+    let duration = |spans: &[LatencySpan], name: &str| {
+        spans
+            .iter()
+            .filter(|span| span.name == name)
+            .map(|span| span.end - span.start)
+            .sum::<u64>()
+    };
+    assert_eq!(duration(&abandoned, "executor_admission"), 1000);
+    assert_eq!(duration(&abandoned, "detect_compiler"), 0);
+
+    parent.transition(Phase::ExecutorStartup, None, 1000);
+    parent.elapsed = 2000;
+    let mut child = TraceHistory::new();
+    child.start = 1200;
+    child.elapsed = 800;
+    let mut success = Vec::new();
+    append_request_spans(&parent, Some(&child), context, 100, 2100, &mut success);
+    assert_eq!(duration(&success, "executor_admission"), 1000);
+    assert_eq!(duration(&success, "executor_startup"), 100);
+    assert_eq!(duration(&success, "detect_compiler"), 800);
+    assert_eq!(duration(&success, "executor_return"), 100);
 }

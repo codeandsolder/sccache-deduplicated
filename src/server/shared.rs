@@ -99,6 +99,8 @@ pub(super) struct SharedExecutor {
     preparations: Arc<tokio::sync::Semaphore>,
     aliases: CompilerAliases,
     result_byte_limit: u64,
+    #[cfg(test)]
+    test_execution: Option<Arc<TestExecution>>,
     #[cfg(feature = "dist-client")]
     memo_broker: Arc<digests::Broker>,
 }
@@ -362,6 +364,8 @@ impl SharedExecutor {
                 .as_ref()
                 .context("shared daemon requires native result policy")?
                 .max_result_bytes,
+            #[cfg(test)]
+            test_execution: None,
             #[cfg(feature = "dist-client")]
             memo_broker: memo_broker.unwrap_or_else(|| {
                 Arc::new(digests::Broker::new(
@@ -429,8 +433,12 @@ impl SharedExecutor {
         }))
     }
 
-    async fn admit(&self, operation: &Operation) -> Result<tokio::sync::SemaphorePermit<'_>> {
-        let _waiting = activity::ChildActivity::waiting();
+    async fn admit(
+        &self,
+        operation: &Operation,
+        activity: &activity::Activity,
+        limits: activity::CompileLimits,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>> {
         let slots = self.executors.as_ref();
         #[cfg(all(
             feature = "dist-client",
@@ -444,7 +452,22 @@ impl SharedExecutor {
             any(target_arch = "aarch64", target_arch = "x86_64")
         )))]
         let _ = operation;
-        Ok(slots.acquire().await?)
+        // Keep the independent, deliberately small inspection-facts lane
+        // on its existing short budget; real compiles use the queue budget.
+        if std::ptr::eq(slots, self.executors.as_ref()) {
+            activity.phase(activity::Phase::ExecutorAdmission);
+        }
+        let _waiting = activity::ChildActivity::waiting();
+        if let Some(reason) = activity.snapshot().deadline_error(limits) {
+            anyhow::bail!("{reason}");
+        }
+        let slot = slots.acquire().await?;
+        // A ready permit and an expired watchdog can race. Check again
+        // before any private child or compiler work can be started.
+        if let Some(reason) = activity.snapshot().deadline_error(limits) {
+            anyhow::bail!("{reason}");
+        }
+        Ok(slot)
     }
 
     async fn execute<C>(
@@ -458,7 +481,34 @@ impl SharedExecutor {
     {
         // Bound outstanding executors separately from physical compiler work.
         let activity = activity::current().context("missing shared compile activity")?;
-        let _slot = self.admit(&operation).await?;
+        // Queue time is bounded from acceptance, not refreshed by heartbeats.
+        let _slot = self
+            .admit(&operation, &activity, service.compile_limits)
+            .await?;
+        activity.phase(activity::Phase::ExecutorStartup);
+        #[cfg(test)]
+        if let Some(test) = &self.test_execution {
+            test.started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if test.block_startup {
+                std::future::pending::<()>().await;
+            }
+            // Exercise the real child phase handoff with its independent
+            // sequence zero and one heartbeat before completing.
+            let child = activity::Activity::new(
+                activity.snapshot().id,
+                &operation.identity(),
+                activity::CompileOwner::Daemon,
+            );
+            activity.observe_executor(child.snapshot())?;
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            child.phase(activity::Phase::CompilerQuery);
+            activity.observe_executor(child.snapshot())?;
+            return Ok(CompileFinished {
+                retcode: Some(0),
+                ..CompileFinished::default()
+            });
+        }
         ensure!(
             peer::alive(peer.context.pidfd.as_fd())?,
             "compile requester exited"
@@ -670,5 +720,333 @@ mod retry_tests {
         .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADF));
         assert_eq!(attempts, 1);
+    }
+}
+
+#[cfg(test)]
+struct TestExecution {
+    started: std::sync::atomic::AtomicUsize,
+    block_startup: bool,
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use crate::{
+        mock_command::ProcessCommandCreator, protocol::Request, session::CompilationSession,
+    };
+    use activity::Phase;
+    use bytes::Bytes;
+    use futures::{SinkExt, StreamExt};
+    use std::{num::NonZeroUsize, sync::atomic::Ordering, time::Duration};
+    use tokio::{io::DuplexStream, task::JoinHandle, time};
+    use tokio_util::codec::{Framed, LengthDelimitedCodec};
+
+    type Rpc = Framed<DuplexStream, LengthDelimitedCodec>;
+    type Service = SccacheService<ProcessCommandCreator>;
+
+    fn fixture(block_startup: bool) -> Result<(Service, Arc<SharedExecutor>, Arc<TestExecution>)> {
+        let session = CompilationSession::for_test();
+        let mut service = Service::mock_with_session(session, tokio::runtime::Handle::current());
+        service.compile_limits = activity::CompileLimits {
+            phase_timeout_secs: 10,
+            execution_timeout_secs: 60,
+        };
+        let config = Config {
+            dist: crate::config::DistConfig {
+                native: Some(toml::from_str(
+                    r#"
+endpoint = "http://127.0.0.1:1"
+platform_contract = "test"
+max_metadata_bytes = 1048576
+max_result_bytes = 1048576
+"#,
+                )?),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut executor = SharedExecutor::new(
+            &config,
+            SharedDaemonConfig {
+                socket_gid: 0,
+                allowed_uids: Default::default(),
+                max_executors: NonZeroUsize::new(1),
+                max_preparations: NonZeroUsize::new(1),
+            },
+            Client::new_num(1),
+            #[cfg(feature = "dist-client")]
+            None,
+        )?;
+        let test = Arc::new(TestExecution {
+            started: Default::default(),
+            block_startup,
+        });
+        executor.test_execution = Some(Arc::clone(&test));
+        Ok((service, Arc::new(executor), test))
+    }
+
+    async fn request(
+        service: Service,
+        executor: Arc<SharedExecutor>,
+    ) -> Result<(Rpc, JoinHandle<Result<()>>)> {
+        request_compile(
+            service,
+            executor,
+            Compile {
+                client_pid: std::process::id(),
+                exe: "rustc".into(),
+                cwd: "/build".into(),
+                args: vec!["input.rs".into()],
+                env_vars: vec![],
+                planned: None,
+            },
+        )
+        .await
+    }
+
+    async fn request_compile(
+        service: Service,
+        executor: Arc<SharedExecutor>,
+        compile: Compile,
+    ) -> Result<(Rpc, JoinHandle<Result<()>>)> {
+        // Use the real public compile RPC, a kernel-authenticated test peer
+        // and the production executor semaphore. Only the privileged child
+        // spawn after admission is replaced by the counted test terminal.
+        let (socket, other) = tokio::net::UnixStream::pair()?;
+        let context = peer::PeerContext::capture(&socket, |_| true)?;
+        drop(other);
+        let role = super::super::ConnectionRole::SharedPublic {
+            executor,
+            peer: Arc::new(Peer {
+                context,
+                stdin: fs::File::open("/dev/null")?.into(),
+            }),
+        };
+        let (client, server) = tokio::io::duplex(8192);
+        let handler = tokio::spawn(service.bind_with_role(server, role));
+        let mut client = Framed::new(client, LengthDelimitedCodec::new());
+        client
+            .send(Bytes::from(crate::ipc::encode(&Request::Compile(compile))?))
+            .await?;
+        assert!(matches!(
+            read(&mut client).await?,
+            Response::Compile(CompileResponse::CompileStarted)
+        ));
+        Ok((client, handler))
+    }
+
+    async fn read(client: &mut Rpc) -> Result<Response> {
+        crate::ipc::decode(&client.next().await.context("public RPC closed")??)
+    }
+
+    async fn finish(client: &mut Rpc) -> Result<CompileFinished> {
+        loop {
+            match read(client).await? {
+                Response::CompileProgress(_) => {}
+                Response::CompileFinished(finished) => return Ok(finished),
+                response => anyhow::bail!("unexpected public response: {response:?}"),
+            }
+        }
+    }
+
+    async fn aborted(client: &mut Rpc) -> Result<String> {
+        let mut output = CompileOutput::default();
+        loop {
+            match read(client).await? {
+                Response::CompileProgress(_) => {}
+                Response::CompileOutput(chunk) => output.push(chunk, 1048576)?,
+                Response::CompileAborted => return output.abort(),
+                response => anyhow::bail!("unexpected public response: {response:?}"),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn public_executor_admission_survives_detection_deadline() -> Result<()> {
+        let (service, executor, test) = fixture(false)?;
+        let busy = executor.executors.acquire().await?;
+        let (mut client, handler) = request(service.clone(), Arc::clone(&executor)).await?;
+        // Cross the old 10-second watchdog while the one real permit is held.
+        time::advance(Duration::from_secs(15)).await;
+        loop {
+            let Response::CompileProgress(progress) = read(&mut client).await? else {
+                anyhow::bail!("queued compile did not survive the detection deadline");
+            };
+            assert_eq!(progress.phase, Phase::ExecutorAdmission);
+            if progress.elapsed_ms >= 10_000 {
+                break;
+            }
+        }
+        assert_eq!(test.started.load(Ordering::SeqCst), 0);
+        drop(busy);
+        loop {
+            let Response::CompileProgress(progress) = read(&mut client).await? else {
+                anyhow::bail!("missing first child phase on the accepted public RPC");
+            };
+            if progress.phase != Phase::ExecutorAdmission {
+                assert_eq!(progress.phase, Phase::DetectCompiler);
+                assert_eq!(progress.phase_sequence, 3);
+                break;
+            }
+        }
+        assert_eq!(finish(&mut client).await?.retcode, Some(0));
+        drop(client);
+        handler.await??;
+        assert_eq!(test.started.load(Ordering::SeqCst), 1);
+        assert_eq!(executor.capacity(), 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn public_executor_admission_deadline_prevents_late_dispatch() -> Result<()> {
+        let (service, executor, test) = fixture(false)?;
+        let busy = executor.executors.acquire().await?;
+        let (mut client, handler) = request(service.clone(), Arc::clone(&executor)).await?;
+        // At the deadline the worker may become runnable before the next
+        // watchdog tick; the post-acquire check must also forbid dispatch.
+        time::advance(Duration::from_secs(60)).await;
+        drop(busy);
+        assert!(
+            aborted(&mut client)
+                .await?
+                .contains("ExecutorAdmission deadline")
+        );
+        assert!(handler.await?.is_err());
+        assert_eq!(test.started.load(Ordering::SeqCst), 0);
+        assert_eq!(executor.capacity(), 1);
+        let (mut client, next) = request(service, Arc::clone(&executor)).await?;
+        assert_eq!(finish(&mut client).await?.retcode, Some(0));
+        drop(client);
+        next.await??;
+        assert_eq!(test.started.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    // Unlike the public timeout case, this isolates the post-grant guard
+    // from the watchdog scheduling order and demonstrates the deadline race.
+    #[tokio::test(start_paused = true)]
+    async fn executor_admission_simultaneous_grant_is_rejected_without_watchdog() -> Result<()> {
+        let (service, executor, test) = fixture(false)?;
+        let busy = executor.executors.acquire().await?;
+        let compile = Operation::Compile(Compile {
+            client_pid: std::process::id(),
+            exe: "rustc".into(),
+            cwd: "/build".into(),
+            args: vec!["input.rs".into()],
+            env_vars: vec![],
+            planned: None,
+        });
+        let owner = Arc::new(activity::Activity::new(
+            "deadline-race".into(),
+            &compile.identity(),
+            activity::CompileOwner::Daemon,
+        ));
+        let admit = activity::scope(
+            &owner,
+            executor.admit(&compile, &owner, service.compile_limits),
+        );
+        tokio::pin!(admit);
+        assert!(futures::poll!(&mut admit).is_pending());
+        time::advance(Duration::from_secs(60)).await;
+        drop(busy);
+        assert!(
+            admit
+                .await
+                .expect_err("late permit")
+                .to_string()
+                .contains("ExecutorAdmission deadline")
+        );
+        assert_eq!(executor.capacity(), 1);
+        assert_eq!(test.started.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn public_executor_admission_cancellation_and_disconnect_release_waiters() -> Result<()> {
+        let (service, executor, test) = fixture(false)?;
+        let busy = executor.executors.acquire().await?;
+        let (mut client, handler) = request(service.clone(), Arc::clone(&executor)).await?;
+        let Response::CompileProgress(progress) = read(&mut client).await? else {
+            anyhow::bail!("missing queued progress");
+        };
+        assert!(service.activities.cancel(&progress.id));
+        assert!(
+            aborted(&mut client)
+                .await?
+                .contains("cancellation requested")
+        );
+        assert!(handler.await?.is_err());
+        let (client, handler) = request(service.clone(), Arc::clone(&executor)).await?;
+        drop(client);
+        handler.await??;
+        drop(busy);
+        let (mut client, next) = request(service, Arc::clone(&executor)).await?;
+        assert_eq!(finish(&mut client).await?.retcode, Some(0));
+        drop(client);
+        next.await??;
+        assert_eq!(test.started.load(Ordering::SeqCst), 1);
+        assert_eq!(executor.capacity(), 1);
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "dist-client",
+        target_env = "gnu",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[tokio::test(start_paused = true)]
+    async fn public_executor_read_only_facts_remain_an_independent_short_lane() -> Result<()> {
+        let (service, executor, test) = fixture(false)?;
+        let busy = executor.executors.acquire().await?;
+        let fact = || Compile {
+            client_pid: std::process::id(),
+            exe: "/release/bin/rustc".into(),
+            cwd: "/build".into(),
+            args: vec!["-vV".into()],
+            env_vars: vec![(
+                crate::compiler::CARGO_INSPECTION_ROOT.into(),
+                "/release".into(),
+            )],
+            planned: None,
+        };
+        let (mut client, handler) =
+            request_compile(service.clone(), Arc::clone(&executor), fact()).await?;
+        assert_eq!(finish(&mut client).await?.retcode, Some(0));
+        drop(client);
+        handler.await??;
+        assert_eq!(test.started.load(Ordering::SeqCst), 1);
+        assert_eq!(executor.capacity(), 0);
+        let facts_busy = executor.inspection_facts.acquire().await?;
+        let (mut client, handler) = request_compile(service, Arc::clone(&executor), fact()).await?;
+        assert!(
+            aborted(&mut client)
+                .await?
+                .contains("DetectCompiler phase deadline")
+        );
+        assert!(handler.await?.is_err());
+        assert_eq!(test.started.load(Ordering::SeqCst), 1);
+        drop(facts_busy);
+        drop(busy);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn public_executor_startup_retains_short_deadline_after_admission() -> Result<()> {
+        let (service, executor, test) = fixture(true)?;
+        let (mut client, handler) = request(service, Arc::clone(&executor)).await?;
+        let Response::CompileProgress(progress) = read(&mut client).await? else {
+            anyhow::bail!("missing startup progress");
+        };
+        assert_eq!(progress.phase, Phase::ExecutorStartup);
+        assert!(
+            aborted(&mut client)
+                .await?
+                .contains("ExecutorStartup phase deadline")
+        );
+        assert!(handler.await?.is_err());
+        assert_eq!(test.started.load(Ordering::SeqCst), 1);
+        assert_eq!(executor.capacity(), 1);
+        Ok(())
     }
 }

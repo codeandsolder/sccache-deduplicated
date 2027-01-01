@@ -48,7 +48,7 @@ fn payload(spec: &CommandSpec, sealed: bool, trailing: bool) -> Result<File> {
     let body = sccache_binary_codec::encoding().encode(spec)?;
     // Fixed independent wire fixture: version tag and then the typed payload.
     file.write_all(&u32::try_from(8 + body.len())?.to_be_bytes())?;
-    file.write_all(b"SCIPCPC1")?;
+    file.write_all(b"SCIPCPC2")?;
     file.write_all(&body)?;
     if trailing {
         file.write_all(b"unexpected")?;

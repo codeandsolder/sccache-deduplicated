@@ -5,7 +5,9 @@ use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-const FRAME_TAG: &[u8] = b"SCIPCPC1";
+// New progress phases are serialized enum variants. Reject mixed local
+// client/daemon generations before accepting compiler work.
+const FRAME_TAG: &[u8] = b"SCIPCPC2";
 const PAYLOAD_LIMIT: u64 = (MAX_FRAME_BYTES - FRAME_TAG.len()) as u64;
 
 use sccache_binary_codec::encoding as codec;
@@ -108,7 +110,7 @@ mod tests {
         assert_eq!(decode::<u32>(&encoded)?, 42);
         assert!(decode::<u32>(&42_u32.to_le_bytes()).is_err());
         let mut wrong_generation = encoded.clone();
-        wrong_generation[FRAME_TAG.len() - 1] = b'0';
+        wrong_generation[FRAME_TAG.len() - 1] = b'1'; // PC1 client must fail before acceptance.
         assert!(decode::<u32>(&wrong_generation).is_err());
         encoded.push(0);
         assert!(decode::<u32>(&encoded).is_err());
