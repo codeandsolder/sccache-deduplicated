@@ -488,26 +488,7 @@ impl SharedExecutor {
         activity.phase(activity::Phase::ExecutorStartup);
         #[cfg(test)]
         if let Some(test) = &self.test_execution {
-            test.started
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if test.block_startup {
-                std::future::pending::<()>().await;
-            }
-            // Exercise the real child phase handoff with its independent
-            // sequence zero and one heartbeat before completing.
-            let child = activity::Activity::new(
-                activity.snapshot().id,
-                &operation.identity(),
-                activity::CompileOwner::Daemon,
-            );
-            activity.observe_executor(child.snapshot())?;
-            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-            child.phase(activity::Phase::CompilerQuery);
-            activity.observe_executor(child.snapshot())?;
-            return Ok(CompileFinished {
-                retcode: Some(0),
-                ..CompileFinished::default()
-            });
+            return test.execute(&activity, &operation).await;
         }
         ensure!(
             peer::alive(peer.context.pidfd.as_fd())?,
@@ -730,6 +711,36 @@ struct TestExecution {
 }
 
 #[cfg(test)]
+impl TestExecution {
+    async fn execute(
+        &self,
+        activity: &activity::Activity,
+        operation: &Operation,
+    ) -> Result<CompileFinished> {
+        self.started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.block_startup {
+            std::future::pending::<()>().await;
+        }
+        // Exercise the real child phase handoff with its independent
+        // sequence zero and one heartbeat before completing.
+        let child = activity::Activity::new(
+            activity.snapshot().id,
+            &operation.identity(),
+            activity::CompileOwner::Daemon,
+        );
+        activity.observe_executor(child.snapshot())?;
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        child.phase(activity::Phase::CompilerQuery);
+        activity.observe_executor(child.snapshot())?;
+        Ok(CompileFinished {
+            retcode: Some(0),
+            ..CompileFinished::default()
+        })
+    }
+}
+
+#[cfg(test)]
 mod admission_tests {
     use super::*;
     use crate::{
@@ -770,7 +781,7 @@ max_result_bytes = 1048576
             &config,
             SharedDaemonConfig {
                 socket_gid: 0,
-                allowed_uids: Default::default(),
+                allowed_uids: std::collections::BTreeSet::default(),
                 max_executors: NonZeroUsize::new(1),
                 max_preparations: NonZeroUsize::new(1),
             },
@@ -779,7 +790,7 @@ max_result_bytes = 1048576
             None,
         )?;
         let test = Arc::new(TestExecution {
-            started: Default::default(),
+            started: std::sync::atomic::AtomicUsize::default(),
             block_startup,
         });
         executor.test_execution = Some(Arc::clone(&test));
@@ -855,7 +866,7 @@ max_result_bytes = 1048576
         loop {
             match read(client).await? {
                 Response::CompileProgress(_) => {}
-                Response::CompileOutput(chunk) => output.push(chunk, 1048576)?,
+                Response::CompileOutput(chunk) => output.push(chunk, 1_048_576)?,
                 Response::CompileAborted => return output.abort(),
                 response => anyhow::bail!("unexpected public response: {response:?}"),
             }
