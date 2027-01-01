@@ -1601,7 +1601,10 @@ where
                 self.serve_compile(&registration.activity, work, sink, requests, chunk_bytes)
                     .await?;
             } else {
-                let budget = self.compile_limits.budget(Phase::IdentifyToolchain);
+                let budget = transfers.control_budget(
+                    request,
+                    self.compile_limits.budget(Phase::IdentifyToolchain),
+                );
                 let Message::WithoutBody(message) =
                     Self::monitor_control(sink, self.dispatch(req, &mut transfers), budget).await?
                 else {

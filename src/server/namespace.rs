@@ -3,8 +3,9 @@
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 use crate::errors::Context;
 use crate::errors::{Result, bail};
-use crate::protocol::{TransferReply, TransferRequest};
+use crate::protocol::{Request, TransferReply, TransferRequest};
 use anyhow::ensure;
+use std::time::Duration;
 
 use super::{ConnectionRole, NativeClient};
 
@@ -31,6 +32,21 @@ impl TransferSession {
 
     pub(super) const fn chunk_bytes(&self) -> usize {
         self.chunk_bytes
+    }
+
+    pub(super) fn control_budget(&self, request: &Request, ordinary: Duration) -> Duration {
+        // A live namespace read can wait for a queued compiler, not just for metadata.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if matches!(request, Request::Transfer(TransferRequest::NativeRead))
+            && let Some(exchange) = self
+                .native
+                .as_ref()
+                .and_then(|native| native.native_exchange.as_ref())
+        {
+            return exchange.remaining();
+        }
+        let _ = request;
+        ordinary
     }
 
     /// The opening connection is the lifetime handle for an entire build,
@@ -412,6 +428,70 @@ mod tests {
                 config.compiler_aliases,
             ),
         ))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_native_read_keeps_heartbeating_past_control_deadline() -> Result<()> {
+        use crate::dist::native::broker::NativeExchange;
+        use crate::mock_command::ProcessCommandCreator;
+        use crate::protocol::Response;
+        use crate::server::{Frame, SccacheService};
+        use futures::{SinkExt as _, StreamExt as _};
+        use std::io::Write as _;
+
+        let client = configured_client()?;
+        let mut transfers = TransferSession::new(1024, &client, &ConnectionRole::Ordinary);
+        let heartbeat = sccache_timing::timeouts().ipc_heartbeat();
+        let ordinary = heartbeat + heartbeat / 2;
+        let request = Request::Transfer(TransferRequest::NativeRead);
+        assert_eq!(transfers.control_budget(&request, ordinary), ordinary);
+        assert!(transfers.handshake().is_some());
+        assert_eq!(transfers.control_budget(&request, ordinary), ordinary);
+
+        let (release, blocked) = std::sync::mpsc::channel();
+        transfers
+            .native
+            .as_mut()
+            .context("missing native fixture")?
+            .native_exchange = Some(NativeExchange::start(
+            1024,
+            heartbeat * 12,
+            None,
+            move |mut stream| {
+                blocked.recv_timeout(Duration::from_secs(5))?;
+                stream.write_all(b"done")?;
+                Ok(())
+            },
+        )?);
+        assert_eq!(
+            transfers.control_budget(&Request::GetStats, ordinary),
+            ordinary
+        );
+        let budget = transfers.control_budget(&request, ordinary);
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let mut sink = tx.sink_err_into::<anyhow::Error>();
+        let read = SccacheService::<ProcessCommandCreator>::monitor_control(
+            &mut sink,
+            transfers.handle(TransferRequest::NativeRead),
+            budget,
+        );
+        let complete = async {
+            for _ in 0..2 {
+                tokio::time::advance(heartbeat).await;
+                assert!(matches!(
+                    rx.next().await,
+                    Some(Frame::Message {
+                        message: Response::Heartbeat
+                    })
+                ));
+            }
+            release.send(())?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (reply, completed) = tokio::join!(read, complete);
+        completed?;
+        assert!(matches!(reply?, TransferReply::Chunk(bytes) if bytes.as_ref() == b"done"));
+        Ok(())
     }
 
     #[tokio::test]

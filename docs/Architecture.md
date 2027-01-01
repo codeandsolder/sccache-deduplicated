@@ -34,6 +34,9 @@ chunks with a separate terminal result at both IPC boundaries. The root-owned
 executor broker applies the configured native result byte budget to the
 aggregate; crossing an individual frame limit is not a compilation failure.
 Incomplete or malformed streams cannot authorize a duplicate local compile.
+A read on an established native action stream can wait across worker queueing and
+execution. It sends ordinary IPC heartbeats, but is bounded by the remaining
+native action deadline rather than a fresh control-request timeout.
 
 The action identity describes the command and its verified input closure.
 Workers obtain immutable CAS inputs, execute the action, and publish verified

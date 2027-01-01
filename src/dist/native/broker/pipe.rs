@@ -23,7 +23,7 @@ type Sender = mpsc::Sender<Bytes>;
 type Receiver = mpsc::Receiver<Bytes>;
 
 fn io_error(error: impl std::fmt::Display) -> io::Error {
-    io::Error::other(error.to_string())
+    io::Error::other(format!("{error:#}"))
 }
 
 #[derive(Clone)]
@@ -214,6 +214,10 @@ impl NativeExchange {
             anyhow::bail!("native daemon stopped reading input");
         }
         Ok(())
+    }
+
+    pub(crate) fn remaining(&self) -> Duration {
+        self.control.remaining().unwrap_or_default()
     }
 
     pub async fn read(&mut self) -> Result<Bytes> {
